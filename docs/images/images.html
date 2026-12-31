@@ -4,7 +4,7 @@
   open this page in Chromium with a device scale factor of 2, set data-theme on <html> to "light" or
   "dark", and take a screenshot of the figure with a transparent page background.
 
-  A figure is 800 px wide and is read at about 358 px on a phone. Keep every text at 25 px or more.
+  A figure is 760 px wide and is read at about 324 px on a phone. Keep every text at 26 px or more.
 -->
 <html lang="en" data-theme="light">
 <meta charset="utf-8">
@@ -28,7 +28,7 @@
   }
   * { box-sizing: border-box; margin: 0; }
   body { font: 400 26px/1.32 "Noto Sans", sans-serif; color: var(--ink); background: transparent; }
-  figure { width: 800px; margin: 0 0 40px; padding: 40px; border-radius: 28px; border: 2px solid var(--edge);
+  figure { width: 760px; margin: 0 0 40px; padding: 20px; border-radius: 28px; border: 2px solid var(--edge);
            background: var(--page); }
   svg { display: block; overflow: visible; }
   h2 { font-size: 38px; line-height: 1.2; letter-spacing: -.5px; }
@@ -67,7 +67,7 @@
 
 <figure id="overview">
   <div class="card center" style="width:430px;margin:0 auto"><b>Your source</b><span class="soft">history, live, or both</span></div>
-  <svg class="down" width="716" height="58"><path class="arrow" d="M358 4V40"/><path class="tip" d="M346 36h24l-12 18z"/><text x="384" y="37" font-size="25" style="fill:var(--soft)">only what is missing</text></svg>
+  <svg class="down" width="716" height="58"><path class="arrow" d="M358 4V40"/><path class="tip" d="M346 36h24l-12 18z"/><text x="384" y="37" font-size="26" style="fill:var(--soft)">only what is missing</text></svg>
   <div class="deep" style="padding-bottom:0">
     <div style="display:flex;justify-content:space-between;align-items:baseline"><b style="font-size:38px">Perper</b><span class="soft">keys in order →</span></div>
     <svg width="652" height="74" style="margin:18px 0 16px" id="track"></svg>
@@ -123,7 +123,7 @@
       <text x="358" y="377" style="fill:var(--stored-ink)">0 to 89, ready for the next reader</text>
     </g>
     <path d="M239 410v10M479 410v10M2 410v10M714 410v10" stroke-width="3" style="stroke:var(--line)"/>
-    <g font-size="25" style="--ink:var(--soft)"><text x="0" y="448">0</text><text x="239" y="448" text-anchor="middle">30</text><text x="479" y="448" text-anchor="middle">60</text><text x="716" y="448" text-anchor="end">minute 89</text></g>
+    <g font-size="26" style="--ink:var(--soft)"><text x="0" y="448">0</text><text x="239" y="448" text-anchor="middle">30</text><text x="479" y="448" text-anchor="middle">60</text><text x="716" y="448" text-anchor="end">minute 89</text></g>
   </svg>
 </figure>
 

@@ -14,13 +14,17 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/images/overview-light.png">
-    <img src="docs/images/overview-light.png" width="640" alt="Your source gives history, live records, or both. Perper asks it only for what is missing. It keeps the records in the order of their keys: some are stored, missing ones are computed once, and live ones follow. They are kept in Delta Lake tables in a directory or on S3. From Perper you read a period, follow live records, or derive a new stream.">
+    <img src="docs/images/overview-light.png" width="600" alt="Your source gives history, live records, or both. Perper asks it only for what is missing. It keeps the records in the order of their keys: some are stored, missing ones are computed once, and live ones follow. They are kept in Delta Lake tables in a directory or on S3. From Perper you read a period, follow live records, or derive a new stream.">
   </picture>
 </p>
 
+<div align="center">
+
 | Rust core | Delta Lake | One commit | No server |
 | :---: | :---: | :---: | :---: |
-| with a Python interface | on disk or on S3 | for rows and coverage | runs in your program |
+| used from Python | on disk or S3 | for rows and proof | runs in your app |
+
+</div>
 
 > [!NOTE]
 > **This is a preliminary version.** The interface may still change, and there is no package on PyPI or
@@ -350,11 +354,12 @@ Next come a stable interface and the first packages. There is no date for them.
 
 ## Learn more and take part
 
-| | |
-| :--- | :--- |
-| [Specification](docs/architecture.md) | What the library promises and how its parts work together. It also describes things that do not work yet. The numbers such as §5.2 in the comments of the code refer to it. |
-| [Contributing](CONTRIBUTING.md) | Where things are, how to run the tests and how to suggest a change. |
-| [Issues](https://github.com/obecto/perper/issues) | Questions and problems are welcome. |
+- The [specification](docs/architecture.md) says what the library promises and how its parts work
+  together. It also describes things that do not work yet. The numbers such as §5.2 in the comments of
+  the code refer to it.
+- [CONTRIBUTING.md](CONTRIBUTING.md) shows where things are, how to run the tests and how to suggest a
+  change.
+- Questions and problems are welcome in the [issues](https://github.com/obecto/perper/issues).
 
 ## License
 
