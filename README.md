@@ -139,9 +139,9 @@ asking the sensor in the kitchen for 60 to 89
 60 readings
 ```
 
-**See what is missing.** Perper keeps a record of the periods that are complete, so a hole is never
-mistaken for silence. A reader can also ask only for what is stored. This example continues the previous
-one, so run `python temperature.py` first and then this program in the same folder:
+**See what is missing.** Perper keeps a record of the periods that are covered, so a period that nobody
+has computed is never mistaken for silence. A reader can also ask only for what is stored. This example
+continues the previous one, so run `python temperature.py` first and then this program in the same folder:
 
 ```python
 import asyncio
@@ -177,9 +177,11 @@ asking the sensor in the kitchen for 90 to 119
 missing: []
 ```
 
-By default, reading computes any missing periods and pins the version of the table that it reads: a note
-in the storage protects its files from being cleaned up. With `pin=False` a stream only reads. It writes
-nothing to the storage, only to the local cache, and stops with an error at the first gap.
+By default, reading computes any periods that are not covered and pins the version of the table that it
+reads: a note in the storage protects its files from being cleaned up. With `pin=False` a stream only
+reads. It writes nothing to the storage, only to the local cache, and stops with an error at the first
+period that is not covered. A declared gap, where records of a live source may be lost, counts as covered
+and does not stop it. `find_incomplete` shows these gaps too.
 
 **Follow live data.** The source gives records as they arrive. Each one is written to a journal on the
 local disk before anybody sees it, and is stored with the rest soon after:
@@ -240,8 +242,9 @@ inputs make its identity. Whoever uses the same definition finds the same stored
 Ray they share it inside one process, if they use the same local backend. With Ray all processes of a
 cluster share it, if they use the same Ray namespace and compatible settings.
 
-**Records and proof belong together.** Rows and the statement that their period is complete are stored in
-one transaction. After a crash a period is either there as a whole or still missing.
+**Records and proof belong together.** Rows and the statement that their period is covered are stored in
+one transaction. After a crash a period is either covered, with all rows that were published for it, or
+still open.
 
 **Versions stay readable.** Each change makes a new version of the table. A read of a fixed version,
 `to_stream(version=...)`, stays the same when late records arrive or an interval is corrected. A read

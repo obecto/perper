@@ -412,7 +412,7 @@ has asked for data of device B yet. The name is registered once. The two new ope
 | What can I request by name? | `resolver.list_datasets()` or `resolver.find_datasets(**filters)` | The loaded names, or the definitions that match the filters on metadata. |
 | How is a particular stream specified? | `resolver.get_metadata("measurements")` | Name, version, parameters with types and initial values, key, schema or the rule for it, support for history and live input. |
 | What is already stored? | `await resolver.list_instances("measurements", device="A")` | A list of `VirtualDataset` for the published datasets that match the given parameters. |
-| What is missing? | `await dataset.find_gaps(0, 299)` | The uncovered intervals in the chosen version of this dataset. |
+| What is not covered? | `await dataset.find_gaps(0, 299)` | The uncovered intervals in the chosen version of this dataset. |
 | Where may records be missing? | `await dataset.find_incomplete(0, 299)` | The uncovered intervals and the declared gaps of the live input, in the same version (§5.4). |
 | Which version should I fix? | `await dataset.latest_version()` or `await dataset.describe_version(17)` | `DatasetVersion`: stream, table, generation, version of the table, of the code and of the schema. |
 | What was it computed from? | `await dataset.parts(0, 299, version=17)` | The whole published parts: interval, number of rows, checksum and the versions of the inputs by role. |
@@ -1012,14 +1012,15 @@ attempts can repeat physical work. External actions of the client remain its own
 ### 5.3. Repeatability and retention
 
 - **Reading one version.** `to_stream(version=...)` reads exactly this version, from the first
-  record to the last. A section that the version does not have is reported with `UncoveredError`,
-  and nothing is filled. Later corrections and late records do not change what such a read gives.
+  record to the last. At the first interval that this version does not cover, it ends with
+  `UncoveredError`, and nothing is filled. It passes through a declared gap (§5.4). Later
+  corrections and late records do not change what such a read gives.
 - **Reading that fills.** Without a version, a read takes the latest one and gives its records up to
-  the first gap. It requests the filling of the gap, takes the latest version again and goes on from
-  its position. If everything is covered at the start, it reads a single version. Otherwise the
-  records can come from several versions, one after the other. Sections that were already given are
-  neither compared with the later versions nor given again. Whoever needs one version for the whole
-  interval first awaits `ensure_data` and then reads a fixed version.
+  the first uncovered interval. It requests the filling of this interval, takes the latest version
+  again and goes on from its position. If everything is covered at the start, it reads a single
+  version. Otherwise the records can come from several versions, one after the other. Sections that
+  were already given are neither compared with the later versions nor given again. Whoever needs one
+  version for the whole interval first awaits `ensure_data` and then reads a fixed version.
 - **Inputs.** The worker reads each stored input from one version during an assignment. Every
   published part records the identity, the version and the range of these inputs. Two parts can be
   computed from different versions of one input. There is no common transaction between tables.
@@ -1042,8 +1043,9 @@ attempts can repeat physical work. External actions of the client remain its own
   This does not require recording the position of every batch. An expired version is reported
   explicitly.
 - **Reading without a trace.** `to_stream(pin=False)` only reads: it writes nothing to the storage,
-  fills nothing and does not start the source. A missing section returns `UncoveredError`, and live
-  records are refused. Such a read does not protect its version. By default, reading protects it.
+  fills nothing and does not start the source. At the first uncovered interval it ends with
+  `UncoveredError`, and live records are refused. Such a read does not protect its version. By
+  default, reading protects it.
 - **A version that has disappeared.** `describe_version`, `parts`, `find_gaps(version=...)` and
   reading a fixed version with `pin=False` compare its files with the storage itself. If one is
   missing, all of them return `VersionUnavailableError`, even if the local cache still holds copies.
@@ -1501,17 +1503,23 @@ A subscription gives these events, which are classes in `perper.live`:
 |---|---|
 | `Rows` | New records of one partition. A live record that is given at once also has the name of its input. Records from the storage, and those that `ordered` has put in order, have none. |
 | `Watermark` | All inputs of the partition are complete up to this key. It does not say that the records are published. |
-| `Gap` | In these keys, records may be missing for good. It names the input, the symbols and the reason. |
+| `Gap` | In these keys, records may be missing for good. It names the input, the symbols and the reason. A subscriber can have received some of these records earlier, although they are not in the table. |
 | `Uncaptured` | Nobody has stored these keys: the capture began later or stood still. |
 | `Invalidated` | Among keys that were already given, the table has changed. It names the intervals and the version. Whoever needs them reads them again. |
 | `Interrupted` | An input has failed and is being started again. |
 | `SplicePending` | The partition is waiting for a change between two captures (§6.1). It is given only with `poll_interval`. |
-| `Ended` | The input of these partitions has ended, and everything from it is published. |
+| `Ended` | The input of these partitions has ended, and nothing from it waits for publication any more. What was lost before stays a declared gap. |
 
 There is no event for each publication: a subscriber is not told which of the records that it got
-early are published by now. Whoever needs to know asks `find_gaps`, or uses only a subscription with
-`poll_interval`. Perper does not follow what a subscriber computes from early records. After a `Gap`
-or `Invalidated`, the subscriber itself decides which of its results no longer hold.
+early are published by now. The coverage does not tell this either. `find_gaps` checks only the
+coverage, and the keys of a declared gap count as covered, although records in them may be lost.
+`find_incomplete` shows the declared gaps too. Whether a particular record is published can be seen
+only in the stored rows themselves: the application reads them from the table, for example with
+`to_stream(pin=False)`, and looks for the record. Until it has found the record there, its own copy
+can be the only one. A subscription with `poll_interval` gives only rows that are already stored.
+
+Perper does not follow what a subscriber computes from early records. After a `Gap` or
+`Invalidated`, the subscriber itself decides which of its results no longer hold.
 
 What is left after a crash depends on `LiveConfig` and on the source:
 
@@ -1615,7 +1623,7 @@ environment.
 ### 7.2. Sharing and history
 
 The checks include the application on one machine, clients in a common Ray cluster, and storage in
-local directories and on a small S3 server inside the tests. On request, they also run against a
+local directories and on a small S3 server inside the tests. Optionally, they also run against a
 real service that is compatible with S3. The cluster has two nodes on one machine, and each has
 processes, resources and a directory for its journal of its own. A check on separate machines is a
 goal.
