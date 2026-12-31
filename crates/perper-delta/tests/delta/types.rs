@@ -88,7 +88,7 @@ fn exotic() -> (DatasetSchema, RecordBatch) {
             Some("a"),
             None,
             Some(""),
-            Some("ж"),
+            Some("\u{436}"),
             None,
             Some("z"),
         ])) as ArrayRef,

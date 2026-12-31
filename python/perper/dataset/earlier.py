@@ -23,6 +23,12 @@ if TYPE_CHECKING:
 #: Only lines with one of these can be about gaps.
 _MARKS = tuple(f'"{kind}' for kind in (*GAPS, *FILLS))
 _COLUMN = "__perper_service"
+#: The names that the core gives to service files, and has ever given: of a publication
+#: or of a merge, and since writers have leases also with the writer. The same rule is
+#: ``parse_path`` in the core.
+_SERVICE_FILE = re.compile(
+    r"service/(part|opt)-(w[0-9a-f]{32}-)?g(0|[1-9][0-9]*)-a(0|[1-9][0-9]*)-[0-9a-f]{32}\.parquet"
+)
 #: How many files are read at once.
 _READERS = 8
 
@@ -166,7 +172,13 @@ class ServiceFiles:
 
 
 def _is_service(path: str) -> bool:
-    return path.startswith("service/")
+    """Whether a file of the log is a service file. The log is data, so a path that only
+    begins like one is refused before anything is opened: it can lead elsewhere."""
+    if not path.startswith("service/"):
+        return False
+    if _SERVICE_FILE.fullmatch(path) is None:
+        raise StorageError(f"the log of a table names a service file that is not one: {path!r}")
+    return True
 
 
 def _place_of(storage: _core.Storage, stream_id: _core.LogicalStreamId) -> tuple[Any, str]:

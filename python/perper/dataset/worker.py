@@ -353,7 +353,9 @@ def coerce_param(name: str, value: Any, kind: type) -> Any:
             pass
     elif isinstance(value, kind) or (kind is list and isinstance(value, tuple)):
         return value
-    raise ConfigurationError(f"the parameter '{name}' must be {kind.__name__}, got {value!r}")
+    # Not the value: it can be a secret that was given to the wrong parameter.
+    found = type(value).__name__
+    raise ConfigurationError(f"the parameter '{name}' must be {kind.__name__}, not {found}")
 
 
 def resolve_params(

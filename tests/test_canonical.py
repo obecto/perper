@@ -178,12 +178,12 @@ CHANNEL = Channel("air", min_rows=2, fingerprint=("t", "what"), look_back=10**6)
 class Captures:
     """Two live captures and the canonical dataset."""
 
-    def __init__(self, tmp_path, storage=None):
+    def __init__(self, tmp_path, storage=None, captured=None):
         self.storage = storage or StorageConfig.local(str(tmp_path / "data"))
         self.workers = {name: Capture.with_wire() for name in ("old", "new")}
         self.datasets = {}
         for name, worker in self.workers.items():
-            dataset = live_dataset(tmp_path, worker, id=name)
+            dataset = live_dataset(tmp_path, worker, id=name, storage=captured)
             self.datasets[name] = dataset
         self.leases = {}
 
@@ -220,9 +220,9 @@ def said(listener):
     return "".join(value["what"] for _, value in listener.rows)
 
 
-def with_captures(tmp_path, scenario, storage=None):
+def with_captures(tmp_path, scenario, storage=None, captured=None):
     async def main():
-        captures = Captures(tmp_path, storage)
+        captures = Captures(tmp_path, storage, captured)
         await captures.start()
         try:
             await scenario(captures)
@@ -1678,6 +1678,22 @@ def test_a_channel_of_an_earlier_release_gets_its_definition(tmp_path):
             await c.writer(replace(LEVELS, where=(("what", "SEA"),))).open()
 
     with_captures(tmp_path, scenario)
+
+
+def test_a_definition_names_the_storage_of_its_captures_as_it_always_did(tmp_path):
+    """Another text for the same storage would refuse the tables that are there."""
+
+    async def scenario(c):
+        await publish_levels(c)
+        async with c.writer(LEVELS) as writer:
+            await writer.advance()
+        facts = (await c.canonical()._snapshot()).facts
+        captures = json.loads(facts["canonical/channel/levels"])["captures"]
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+        assert captures["old"]["storage"] == f"s3://bucket@{endpoint}/ as default"
+
+    with S3Server() as server:
+        with_captures(tmp_path, scenario, captured=server.storage(tmp_path / "cache"))
 
 
 # Late rows of a capture that was left

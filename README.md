@@ -7,8 +7,8 @@ arrives next. The core is written in Rust and the interface is Python.
 
 > [!NOTE]
 > This is a preliminary version, and the interface may still change. It has no package on PyPI or
-> crates.io yet, so you build it from source. The `perper` that PyPI has is an earlier library with
-> another design. `pip install perper` does not give you what this page describes.
+> crates.io yet, so you build it from source. The `perper` package currently on PyPI is an earlier
+> library with a different design. `pip install perper` does not give you what this page describes.
 
 ## What is it for?
 
@@ -52,6 +52,8 @@ pip install .
 ```
 
 `pip install ".[ray]"` adds what is needed to share the work on a [Ray](https://www.ray.io) cluster.
+Use only a cluster in which you trust every participant: errors travel between its processes as pickled
+Python objects, and reading such an object can run code.
 
 ## A few examples
 
@@ -86,7 +88,9 @@ asyncio.run(main())
 3 73.4
 ```
 
-**Read a period.** A dataset also stores what it has computed. Save this as `temperature.py`:
+**Read a period.** The `VirtualStream` above computes its records again at every read. To store them,
+describe the source as a `VirtualDatasetWorker`, where `_retrieve_range` does what `enumerate_range` did,
+and make a dataset from it with `VirtualDataset.create`. Save this as `temperature.py`:
 
 ```python
 # temperature.py
@@ -136,7 +140,8 @@ asking the sensor in the kitchen for 60 to 89
 ```
 
 **See what is missing.** Perper keeps a record of the periods that are complete, so a hole is never
-mistaken for silence. A reader can also ask only for what is stored:
+mistaken for silence. A reader can also ask only for what is stored. This example continues the previous
+one, so run `python temperature.py` first and then this program in the same folder:
 
 ```python
 import asyncio
@@ -150,6 +155,7 @@ async def main():
     print("missing:", await kitchen.find_gaps(0, 119))
 
     stored = kitchen.to_stream(pin=False)  # only reads, computes nothing
+    last = None
     try:
         async for minute, reading in stored.enumerate_range(80, 119):
             last = minute
@@ -170,6 +176,10 @@ stopped after 89: version 3 of the dataset 'temperature' does not cover [90, 119
 asking the sensor in the kitchen for 90 to 119
 missing: []
 ```
+
+By default, reading computes any missing periods and pins the version of the table that it reads: a note
+in the storage protects its files from being cleaned up. With `pin=False` a stream only reads. It writes
+nothing to the storage, only to the local cache, and stops with an error at the first gap.
 
 **Follow live data.** The source gives records as they arrive. Each one is written to a journal on the
 local disk before anybody sees it, and is stored with the rest soon after:
@@ -227,13 +237,16 @@ asyncio.run(main())
 inputs make its identity. Whoever uses the same definition finds the same stored records.
 
 **Each key is computed once.** Readers that need the same missing period share one computation. Without
-Ray this holds inside one process. With Ray it holds for all processes of a cluster.
+Ray they share it inside one process, if they use the same local backend. With Ray all processes of a
+cluster share it, if they use the same Ray namespace and compatible settings.
 
 **Records and proof belong together.** Rows and the statement that their period is complete are stored in
 one transaction. After a crash a period is either there as a whole or still missing.
 
-**Versions stay readable.** Each change makes a new version of the table. A reader keeps the one it has
-started with, also when late records arrive or an interval is corrected.
+**Versions stay readable.** Each change makes a new version of the table. A read of a fixed version,
+`to_stream(version=...)`, stays the same when late records arrive or an interval is corrected. A read
+that also fills gaps can go on with newer versions, and it does not check again what it has already
+given. Results that depend on a corrected interval are computed again by the application, not by Perper.
 
 **The core stands alone.** The Rust crate `perper-core` needs neither Python nor Ray nor storage, so a Rust
 program can embed it. See the
@@ -244,7 +257,8 @@ program can embed it. See the
 - The interface and the format of the stored tables may change between versions.
 - Keys of stored datasets are 64-bit integers, for example a time in nanoseconds.
 - It is developed and tested on Linux only.
-- One process at a time writes to a table. When another one takes over, the first is refused.
+- Only one process can write to a table at a time. If another takes over, further writes from the first
+  are rejected.
 - An S3-compatible service must be able to create an object only if it does not exist. Without that
   Perper only reads from it.
 - An operator written in Rust cannot be used from Python yet, except for the rolling sum that serves as
@@ -255,8 +269,8 @@ program can embed it. See the
 
 Streams, stored datasets, the catalog, live capture, maintenance of the tables and the Ray backend work
 and have tests. Storage is tested on local directories and against a small S3 server inside the tests.
-On request the tests also run against a real service, and they have passed on one that is compatible
-with S3 and supports conditional writes.
+Optionally, the tests also run against a real service (see [CONTRIBUTING.md](CONTRIBUTING.md#run-the-tests)).
+They have passed on one that is compatible with S3 and supports conditional writes.
 
 Next come a stable interface and the first packages. There is no date for them.
 

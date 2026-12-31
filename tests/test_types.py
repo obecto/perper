@@ -40,7 +40,7 @@ def table():
                 [-(2**63), -5, 0, 1, 1, 2, 3, 2**53 + 1, 2**63 - 2, 2**63 - 1], pa.int64()
             ),
             "raw": pa.array([b"", None, b"\x00\xff", b"a\nb"] + [b"x"] * 6, pa.binary()),
-            "text": pa.array(["", None, "мярка", "a"] + ["x"] * 6, pa.string()),
+            "text": pa.array(["", None, "café", "a"] + ["x"] * 6, pa.string()),
             "valid": pa.array([True, False, None] + [True] * 7, pa.bool_()),
             "count": pa.array([2**63 - 1, -(2**63), None, 2**53 + 1] + [0] * 6, pa.int64()),
             "single": singles,

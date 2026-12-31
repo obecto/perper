@@ -11,6 +11,8 @@ from perper import (
     ParamValue,
     PublishConfig,
     Quantity,
+    Storage,
+    StorageConfig,
     VirtualDataset,
     VirtualDatasetWorker,
 )
@@ -124,3 +126,53 @@ def test_publish_settings_do_not_belong_to_the_identity(storage):
 def test_wrong_parameters_are_refused_at_once(params):
     with pytest.raises(ConfigurationError):
         VirtualDataset.create(id="m", worker_type=Source, params=params)
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://user@s3.example",
+        "https://user:hidden@s3.example",
+        "https://:hidden@s3.example",
+        "https://s3.example?token=hidden",
+        "https://s3.example#hidden",
+        "http://user:hidden@s3.example",
+        "user:hidden@s3.example",
+        "https://user:hidden@s3.example:port",
+    ],
+)
+def test_an_endpoint_with_a_secret_is_refused_and_not_repeated(endpoint):
+    """At once, so it is in no ``repr`` and in no table."""
+    with pytest.raises(ConfigurationError, match="the S3 endpoint") as caught:
+        StorageConfig.s3("bucket", "here", endpoint=endpoint)
+    for text in (str(caught.value), repr(caught.value)):
+        assert not any(part in text for part in ("user:", "user@", "hidden", "s3.example"))
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://s3.example",
+        "https://s3.example/",
+        "https://S3.Example:443",
+        "https://s3.example:9000/below/a/path",
+    ],
+)
+def test_a_storage_is_named_by_its_endpoint_exactly_as_it_is_written(tmp_path, endpoint):
+    options = {"root_prefix": "/some/where/", "access_scope": "team", "cache_dir": str(tmp_path)}
+    config = StorageConfig.s3("bucket", "here", endpoint=endpoint, **options)
+    name = f"s3://bucket@{endpoint}/some/where as team"
+    for each in (config, pickle.loads(pickle.dumps(config))):
+        assert repr(each) == f"StorageConfig({name})"
+        assert Storage(each).location == name
+
+
+def test_a_value_of_the_wrong_type_is_not_repeated(storage):
+    """A parameter can be a secret that was given to the wrong one."""
+
+    class Counted(VirtualDatasetWorker):
+        params_schema = {"count": int}
+
+    with pytest.raises(ConfigurationError, match="'count' must be int, not str$") as caught:
+        VirtualDataset.create("counted", Counted, {"count": "hidden"}, storage=storage)
+    assert "hidden" not in str(caught.value)

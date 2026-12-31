@@ -26,7 +26,7 @@ description. Please leave out passwords, keys and private data.
 | `python/perper` | The Python interface. Only `perper.ray` imports Ray. |
 | `tests` | The tests of the Python interface. |
 
-Importing the package starts nothing, and the library depends on no program that uses it.
+Importing the package starts nothing, and the library must not depend on any particular application.
 
 ## Run the tests
 
@@ -40,8 +40,9 @@ python -m pytest
 
 Without Ray (`pip install . pytest`) the tests that need a cluster are skipped.
 
-The tests against a real S3 service run only when you configure them. They write below a prefix of
-their own and remove everything at the end:
+The tests against a real S3 service are off unless you turn them on with the settings below. Each test
+writes only to a new folder of its own under `PERPER_TEST_S3_PREFIX`, and at the end it removes only that
+folder. A test that is killed can leave its folder behind.
 
 ```sh
 export PERPER_TEST_S3_ENDPOINT=https://... PERPER_TEST_S3_REGION=...

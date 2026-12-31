@@ -70,6 +70,8 @@ pub struct S3Config {
     /// The endpoint URL. When absent, [`Credentials::Environment`] also takes
     /// the endpoint from `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL` or
     /// `AWS_ENDPOINT`, in this order. Without any of them AWS is used.
+    /// It is part of what is stored and shown, so it must not hold a secret:
+    /// see [`S3Config::check_endpoint`].
     pub endpoint: Option<String>,
     /// Whether plain HTTP endpoints are allowed.
     pub allow_http: bool,
@@ -131,6 +133,31 @@ impl S3Config {
         }
     }
 
+    /// Refuses an endpoint that cannot be used, or that has a user, a password,
+    /// a query or a fragment. Those can be secrets, and the endpoint is written
+    /// to logs and to the storage. So the error does not repeat it either.
+    pub fn check_endpoint(endpoint: &str, allow_http: bool) -> Result<()> {
+        let url = Url::parse(endpoint)
+            .map_err(|error| Error::InvalidConfig(format!("the S3 endpoint: {error}")))?;
+        if url.scheme() != "https" && !(url.scheme() == "http" && allow_http) {
+            return Err(Error::InvalidConfig(
+                "the S3 endpoint must use https (or http with allow_http)".into(),
+            ));
+        }
+        let is_plain = url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none();
+        if !is_plain {
+            return Err(Error::InvalidConfig(
+                "the S3 endpoint must not have a user, a password, a query or a fragment: \
+                 give the credentials as access keys"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The client configuration, with the environment read exactly once.
     pub(crate) fn resolve(&self) -> Result<ResolvedS3> {
         let variables = std::env::vars_os()
@@ -177,13 +204,7 @@ impl S3Config {
             }
         }
         if let Some(endpoint) = endpoint {
-            let url = Url::parse(endpoint)
-                .map_err(|error| Error::InvalidConfig(format!("endpoint `{endpoint}`: {error}")))?;
-            if url.scheme() != "https" && !(url.scheme() == "http" && self.allow_http) {
-                return Err(Error::InvalidConfig(format!(
-                    "endpoint `{endpoint}` must use https (or http with allow_http)"
-                )));
-            }
+            Self::check_endpoint(endpoint, self.allow_http)?;
             builder = builder.with_endpoint(endpoint);
         }
         if self.checksum_mode == ChecksumMode::Sha256 {
@@ -580,6 +601,62 @@ mod tests {
             .is_err()
         );
         assert!(!format!("{:?}", sample()).contains("very-secret"));
+    }
+
+    #[test]
+    fn an_endpoint_with_a_secret_is_refused_and_not_repeated() {
+        for endpoint in [
+            "https://user@s3.example",
+            "https://user:hidden@s3.example",
+            "https://:hidden@s3.example",
+            "https://s3.example?token=hidden",
+            "https://s3.example/path?hidden",
+            "https://s3.example#hidden",
+            "http://user:hidden@s3.example",
+            "user:hidden@s3.example",
+            "//user:hidden@s3.example",
+            "https://user:hidden@s3.example:port",
+        ] {
+            let configured = S3Config {
+                endpoint: Some(endpoint.into()),
+                ..sample()
+            };
+            let from_environment = S3Config {
+                credentials: Credentials::Environment,
+                endpoint: None,
+                ..sample()
+            };
+            let variables = BTreeMap::from([("AWS_ENDPOINT_URL".to_owned(), endpoint.to_owned())]);
+            for error in [
+                configured.resolve_with(&BTreeMap::new()).unwrap_err(),
+                from_environment.resolve_with(&variables).unwrap_err(),
+            ] {
+                assert!(matches!(error, Error::InvalidConfig(_)));
+                for shown in [error.to_string(), format!("{error:?}")] {
+                    for part in ["user:", "user@", "hidden", "s3.example"] {
+                        assert!(!shown.contains(part), "{endpoint}: {shown}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn other_endpoints_name_the_storage_exactly_as_they_are_written() {
+        for endpoint in [
+            "https://s3.example",
+            "https://s3.example/",
+            "https://S3.Example:443",
+            "https://s3.example:9000/below/a/path",
+            "https://[::1]:9000",
+        ] {
+            let config = S3Config {
+                endpoint: Some(endpoint.into()),
+                ..sample()
+            };
+            let resolved = config.resolve_with(&BTreeMap::new()).unwrap();
+            assert_eq!(resolved.address, format!("path-style {endpoint}"));
+        }
     }
 
     #[test]

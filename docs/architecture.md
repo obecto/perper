@@ -15,13 +15,17 @@ live data.
 This document is the contract of the library: what it promises, how the parts work together and how
 that is checked. The code and the tests refer to its sections by number, so the numbers are stable.
 
+It describes the library as designed, and not everything in it works yet. The README says what works
+today, under [Limitations](../README.md#limitations) and [State of the
+project](../README.md#state-of-the-project).
+
 - [1. Architectural decisions](#1-architectural-decisions)
 - [2. Public interface](#2-public-interface)
 - [3. One definition, the same behavior](#3-one-definition-the-same-behavior)
 - [4. How the graph runs](#4-how-the-graph-runs)
 - [5. Durable history and recovery](#5-durable-history-and-recovery)
 - [6. From history to live data](#6-from-history-to-live-data)
-- [7. How the library is accepted](#7-how-the-library-is-accepted)
+- [7. How the library is verified](#7-how-the-library-is-verified)
 
 ## 1. Architectural decisions
 
@@ -32,28 +36,30 @@ checks.
    functions and configuration. The library, its examples and its tests work in a clean environment.
 2. **The core is written in Rust. Python is a full interface for writing and using streams.**
    Authors combine streams in both languages in one graph. One and the same Rust implementation can
-   run locally from Python, in a Ray worker and directly in the process of a Rust application.
+   run locally from Python, in a Ray worker and directly in the process of a Rust application. How
+   much of this Python can use today is in the [README](../README.md#limitations).
 3. **Ray finds and starts the participants and distributes the work.** Perper decides which stream
    is wanted, which parts are missing, which work can be shared and what each subscriber receives.
-4. **Delta Lake keeps the durable history, through delta-rs on S3.** Clients see one logical
-   dataset. The local file cache is transparent. Whether a result is stored is chosen for each
-   stream.
+4. **Delta Lake keeps the durable history, through delta-rs, in a local directory or on S3.**
+   Clients see one logical dataset. The local file cache is transparent. Whether a result is stored
+   is chosen for each stream.
 5. **`VirtualDatasetActor` coordinates, `VirtualDatasetWorker` retrieves the data.** A shared
    dataset has one active coordinator. Perper creates separate instances of the worker to run at the
    same time. The author of the source implements the behavior of the worker. The common coordinator
    is internal to Perper.
-6. **Intervals arise on request.** The author can override `split_range(from_key, to_key)` in their
-   `VirtualDatasetWorker` or `VirtualStream`. By default, the method returns `[(from_key, to_key)]`.
-   Perper checks the parts and decides which are ready to run in parallel.
-7. **Readers share the filling and read the history independently.** For a durable dataset, each
-   reads what is published in Delta or a cached copy of it. Early delivery of live data is optional
-   (§6.2).
+6. **Intervals are decided on request, not in advance.** The author can override
+   `split_range(from_key, to_key)` in their `VirtualDatasetWorker` or `VirtualStream`. By default,
+   the method returns `[(from_key, to_key)]`. Perper checks the parts and decides which are ready to
+   run in parallel.
+7. **Readers share the work of filling gaps and read the history independently.** For a durable
+   dataset, each reads what is published in Delta or a cached copy of it. Early delivery of live
+   data is optional (§6.2).
 8. **History and live input use one pair of settings for writing.** Every durable dataset has a
    target size of a Parquet file in bytes and a time for collecting data. When a retrieval ends
    normally, the finished remainder is submitted at once (§2.6).
-9. **Background compaction uses the same target size.** Perper joins suitable small files with
-   `OPTIMIZE`. `VACUUM` can then free the space of old files, once their retention time has passed
-   and the versions that are still needed are protected (§5.5).
+9. **Compaction uses the same target size.** While the application runs the maintenance, Perper
+   joins suitable small files with `OPTIMIZE`. `VACUUM` then frees the space of old files, once
+   their retention time has passed and the versions that are still needed are protected (§5.5).
 10. **The catalog helps to choose a stream.** `DatasetResolver` shows the definitions that are
     loaded in the application and can search the stored datasets in the chosen namespace. Coverage
     is checked in the Delta table itself. Work on a known stream can start without going through the
@@ -87,26 +93,27 @@ execution. An embedded program can work entirely on its own.
 | Part | Responsibility and dependencies |
 |---|---|
 | Rust core | Definitions, identity, dependencies, intervals, ordering, state and progress rules. Local execution takes typed inputs from the program. |
-| Python interface | The existing classes, asynchronous enumeration, Python functions and the connection to Rust through [PyO3](https://pyo3.rs/main/parallelism). |
+| Python interface | Classes for streams and datasets, asynchronous enumeration, functions written in Python, and the connection to the Rust core through [PyO3](https://pyo3.rs). |
 | Distributed execution | The Python adapter for Ray creates the named coordinator and the separate workers. The Rust core plans the intervals and checks the progress, whatever the language of the source. |
 | Catalog | The application registers its names and definitions. To search for stored datasets and gaps, `DatasetResolver` uses the storage adapter. |
-| Batch data and history | Conversion to Arrow and a separate Rust adapter for [delta-rs](https://github.com/delta-io/delta-rs), a file cache and S3. |
+| Batch data and history | Conversion to Arrow and a separate Rust adapter for [delta-rs](https://github.com/delta-io/delta-rs), a file cache, local directories and S3. |
 
 Dependencies point towards the core. A minimal Rust program compiles without Python, Ray, Arrow,
 Delta or a network client. This is checked on the real dependency tree, with separate packages and
 [optional Cargo dependencies](https://doc.rust-lang.org/cargo/reference/features.html). Importing
 the library in Python starts no cluster, opens no storage and does not change global logging. A
 local transformation works with the input it is given. A published version can be read through
-delta-rs without a running producer. A shared computation uses one and the same Ray contract on one
-machine or on several.
+delta-rs without a running producer. A shared computation uses the same Ray contract on one machine
+or across several.
 
 ## 2. Public interface
 
-The Python client interface keeps the names and the meaning of the reading operations. Rust uses the
-same concepts, with typed keys and values. Reading a source asynchronously and feeding a record that
-is already there use one and the same definition. For authors of particular datasets, the class that
-they inherit from to retrieve data changes (§2.4). The client still names only the interval that it
-needs. The number of workers and the boundaries of the tasks are not part of the request.
+The Python client interface keeps the names and the meaning of the reading operations of the earlier
+version (§2.2). Rust uses the same concepts, with typed keys and values. Reading a source
+asynchronously and feeding a record that is already there use one and the same definition. For
+authors of particular datasets, the class that they inherit from to retrieve data changes (§2.4).
+The client still names only the interval that it needs. The number of workers and the boundaries of
+the tasks are not part of the request.
 
 ### 2.1. Stream, enumeration and dataset
 
@@ -151,7 +158,7 @@ that belong to it and releases the buffers of the client. In a shared computatio
 continue. An error in the source or in the function is passed on with the node, the partition and
 the last safe position. It never turns into a normal end.
 
-The existing operations are used for bounded reading. The author of the particular stream decides
+The same operations are used for bounded reading. The author of the particular stream decides
 whether to choose a version by an additional field. This can be expressed with a filter or a derived
 stream. An enumeration creates no copy, no new name and no durable dataset.
 
@@ -543,17 +550,18 @@ the chosen version at the executor.
 
 1. The author supplies a function or a worker type in Python, or a compiled Rust module. For Rust,
    the application links the same package into the embedded program and into the Python extension.
-   Suitable [binary packages for Python](https://pyo3.rs/main/building-and-distribution) are
-   published for the target platforms.
+   Ready [binary packages for Python](https://pyo3.rs/main/building-and-distribution) for the target
+   platforms are a goal. Until there are any, the extension is built from the source code.
 2. When the execution is prepared, every environment connects the description with the
    implementation that it has locally. It checks the versions, the inputs, the types and the
    necessary abilities. For shared filling, the coordinator must be able to call the division rule
    of the same version of the definition. If something is missing, Perper names the path from the
    requested result to the incompatible node and the specific reason.
-3. The manifest of the execution holds the exact packages, dependencies, build settings and the
-   platform. Different binary files from the same source code can share results only if they keep
-   one and the same numeric contract. An option that changes the result is part of the version of
-   the computation. Unknown compatibility means separate results.
+3. Different binary files from the same source code can share results only if they keep one and the
+   same numeric contract. An option that changes the result is part of the version of the
+   computation. Unknown compatibility means separate results. A manifest of the execution, with the
+   exact packages, dependencies, build settings and the platform, is a goal. Perper does not write
+   one yet, so the author changes the version when a build gives other results.
 
 Workers exchange a description, input positions, data and, if needed, serialized state. Addresses of
 functions, objects of the interpreter and the internal layout of Rust structures in memory are not
@@ -1003,16 +1011,28 @@ attempts can repeat physical work. External actions of the client remain its own
 
 ### 5.3. Repeatability and retention
 
-- **Reading.** A request for versions that are already fixed returns exactly those or reports what
-  is missing. A request that fills can add missing sections. It keeps a description of the input
-  versions and boundaries that it used, also for intermediate streams that are not stored
-  themselves. A conflicting change of a section that has already been delivered requires reading
-  again. Before a successful end, it is checked that all delivered parts are compatible with the
-  chosen set of versions. There is no common atomic transaction between tables.
-- **Corrections.** After a correction, the output intervals affected are computed again, along the
-  dependencies. For state that accumulates, this continues until the state and the following inputs
-  are proven to match, or to the end. An old checkpoint with a changed input is invalid. The old
-  result can be reproduced as long as the versions that took part are available.
+- **Reading one version.** `to_stream(version=...)` reads exactly this version, from the first
+  record to the last. A section that the version does not have is reported with `UncoveredError`,
+  and nothing is filled. Later corrections and late records do not change what such a read gives.
+- **Reading that fills.** Without a version, a read takes the latest one and gives its records up to
+  the first gap. It requests the filling of the gap, takes the latest version again and goes on from
+  its position. If everything is covered at the start, it reads a single version. Otherwise the
+  records can come from several versions, one after the other. Sections that were already given are
+  neither compared with the later versions nor given again. Whoever needs one version for the whole
+  interval first awaits `ensure_data` and then reads a fixed version.
+- **Inputs.** The worker reads each stored input from one version during an assignment. Every
+  published part records the identity, the version and the range of these inputs. Two parts can be
+  computed from different versions of one input. There is no common transaction between tables.
+- **Corrections.** A correction is a new version of the table that it belongs to. Perper computes no
+  dependent results again by itself. That is the task of the application. `corrected_between` shows
+  which keys were corrected between two versions, `parts` shows from which versions of the inputs a
+  result was computed, and a subscriber gets `Invalidated` (§6.2). The application finds the output
+  intervals affected, computes them again and publishes them as corrections of their own. For state
+  that accumulates, it goes on until the state and the following inputs are proven to match, or to
+  the end, and it does not use a checkpoint from before the change of the input. The datasets in
+  Python have no method yet that publishes a correction. For now this takes `replace_interval` of
+  the publisher in the Rust adapter. The old result can be reproduced as long as the versions that
+  took part are available.
 - **Cache.** Reading loads the necessary objects or parts of them. The key includes the storage, the
   scope of access, the table and the immutable identity of the object. A partly downloaded file is
   never offered as finished. Removing the local cache does not change the results.
@@ -1128,34 +1148,42 @@ reads themselves can differ in their cost for network and decoding. The notices 
 speed up reading. Correctness depends neither on receiving every notice nor on a cache that has been
 kept.
 
-### 5.5. Automatic background maintenance
+### 5.5. Background maintenance
 
 Frequent publications can pile up [many small
 files](https://docs.delta.io/best-practices/#compact-files). Grouping finished files in one
 transaction reduces the number of transactions. Perper joins the small files with **`OPTIMIZE`** and
-then checks which obsolete files it can remove with **`VACUUM`**. Reading, starting a process and
-finishing `ensure_data` do not wait for this cycle.
+then checks which obsolete files it can remove with **`VACUUM`**. The application decides whether
+and where this runs. Reading and starting a process do not wait for it. A publication can wait for a
+part of it, as described below.
 
-**One target for writing and compacting.** For every compaction, Perper passes
-`target_file_size_bytes` of §2.6 to
-[`OptimizeBuilder::with_target_size`](https://docs.rs/deltalake/latest/deltalake/operations/optimize/struct.OptimizeBuilder.html#method.with_target_size).
+**One target for writing and compacting.** Every compaction uses `target_file_size_bytes` of §2.6.
+Perper chooses the files and joins them itself. It does not use
+[`OptimizeBuilder`](https://docs.rs/deltalake/latest/deltalake/operations/optimize/struct.OptimizeBuilder.html)
+of delta-rs, for two reasons. After a conflict, that one moves its transaction to a later version by
+itself, without the check of §5.2. It also writes the rows through the schema of Delta, which does
+not keep some Arrow types, such as lists of a fixed size. Before Perper publishes a joined file, it
+reads the file back and compares its content with the files that it replaces. In the log, the
+operation has the usual name `OPTIMIZE`.
+
 The actual size of a closed file is taken from the Delta log. A file counts as small if its size is
 **below half** of the target. With a target of 16 MiB, the threshold is 8 MiB. With a target of 32
 MiB, it becomes 16 MiB. A file exactly at the threshold is not counted. There is no separate setting
 for this size.
 
-**When it is triggered.** After a publication, Perper updates the number and the age of the active
-small files from the changes in the Delta log, without reading the content of the Parquet files.
-Every physical partition is considered separately. If the table has no partitions, the whole table
-is considered. The boundaries of `split_range` create no physical partitions. The following criteria
-apply by default. They can be configured.
+**When it is triggered.** The rules below apply while a `MaintenanceRunner` works (see “Who does the
+work”). After a publication, Perper updates the number and the age of the active small files from
+the changes in the Delta log, without reading the content of the Parquet files. Every physical
+partition is considered separately. If the table has no partitions, the whole table is considered.
+The boundaries of `split_range` create no physical partitions. The following criteria apply by
+default. They can be configured.
 
 | Condition | Action |
 |---|---|
 | Number | With at least 32 new small files in one physical partition, Perper checks whether a compaction would be useful. |
 | Age | For a weaker stream, the check is triggered 24 hours after the publication of the oldest waiting small file, even without a new request. |
 | Benefit | Whichever condition applies, there must be at least two compatible files that fit into the target size together, and the plan must reduce the number of files. A lone file waits for a later change. |
-| Postponed cleaning | When a deadline for cleaning passes, Perper checks whether there is work for `OPTIMIZE` and then goes on to `VACUUM`, also for a table without new records. |
+| Regular look | Every `check_interval`, 300 seconds by default, Perper checks whether there is work for `OPTIMIZE` and then goes on to `VACUUM`, also for a table without new records. |
 
 **Which files are joined.** Only neighbors by their smallest key. A group is closed when the next
 file does not fit into the target or is full. Between the pieces of a joined file, no other file
@@ -1181,7 +1209,7 @@ A small remainder can be joined with future files. When no compaction is useful,
 repeated attempts on the same files. If the deadline of the first file has passed, the appearance of
 a second compatible file triggers the check at once. The age of the first survives a restart.
 
-Every publication notifies the background executor. It reads only the log of the table and starts a
+Every publication notifies the `MaintenanceRunner`. It reads only the log of the table and starts a
 cycle at once if the plan already contains a useful compaction. With local storage, the notice is
 the new version in the log itself, so it works for a publication from any process. Whether the next
 version is there is checked 10 times a second. With object storage, the notice comes from the
@@ -1189,12 +1217,30 @@ coordinator, through which the clients of the dataset go. Waiting for a notice d
 coordinator without other work alive. A failed cycle is repeated after `check_interval`, and a new
 publication does not speed it up.
 
-**Who does the work.** Perper keeps the next deadline of the table independently of the life of the
-clients. The background executor of Perper finds the same coordinator as in §4.3. After a restart,
-it reconciles the last successful maintenance and the active files with the log. Simultaneous
-signals for one table are joined into one cycle. The work on the files is outside the coordinator,
-and the current writes and reads take precedence. Publishing the changes goes through the same right
-to write as in §5.2.
+**Who does the work.** Perper starts no maintenance by itself. The application runs a
+`MaintenanceRunner` for the datasets that it chooses, until it sets the event `stop`:
+
+```python
+runner = MaintenanceRunner({"readings": dataset}, catalogs=[storage])
+await runner.run(stop)
+```
+
+A single cycle can be run with `await dataset.maintain()`. If nobody does either, files are neither
+joined nor deleted, and reading and writing go on.
+
+- **Order and deadlines.** The runner takes the tables one after another, so a long cycle delays the
+  others. Its deadlines are only in its memory. After a restart it goes through all tables once and
+  takes the active files and their age from the log.
+- **The right to publish.** A cycle goes through the same right to write as in §5.2. On Ray it runs
+  in the coordinator of §4.3. With `LocalBackend` it runs in the process of the runner, so the
+  runner belongs in the process that writes the table. In another process it would take over the
+  right to publish. Simultaneous requests for a cycle of one table share one cycle.
+- **What waits.** While the files are being joined, new data can be published. The transaction of
+  the compaction, `VACUUM` and writing a checkpoint of Delta hold the publisher until they end. A
+  publication that comes in this time waits, and so does an `ensure_data` that needs it. A long
+  cleaning therefore delays both.
+
+A cycle has these steps:
 
 1. **`OPTIMIZE`.** [Compaction](https://docs.delta.io/optimizations-oss/) rewrites the chosen files.
    Before publishing, it is checked whether the files to be replaced are still active. A conflict
@@ -1217,9 +1263,9 @@ the start of the cleaning.
 
 **An unpublished file** is cleaned up only when its writer has ended and no transaction with an
 unknown outcome contains it. Before its first upload, every writer stores a record
-`leases/<stream>/writers/<WriterId>.json` and then renews it. The identifier of the writer is in the name
-of each of its files. A writer has ended when its record is missing or has expired by the clock of
-the storage. An expired record is not restored: the writer ends with `LeaseLost`, and a new one
+`leases/<stream>/writers/<WriterId>.json` and then renews it. The identifier of the writer is in the
+name of each of its files. A writer has ended when its record is missing or has expired by the clock
+of the storage. An expired record is not restored: the writer ends with `LeaseLost`, and a new one
 repeats what is not published. Only the writer that does the cleaning can report earlier that
 attempts of its own have ended. The two sides act in opposite order, so that they cannot miss each
 other:
@@ -1228,7 +1274,11 @@ other:
   the latest version of the table. It deletes only announced files that are still not needed after
   all these reads.
 - The writer records its transaction in `commits/`, then checks that its own record still holds, and
-  only then sends the request. If the record has expired, it does not send it.
+  only then sends the request. If the record has expired, it does not send it. This check is made
+  before the first request only. If the answer to a request that was sent in time is lost, the same
+  request for the same version can be repeated after the record has expired. The first one may
+  already have been carried out, only one of them can create the version, and `commits/` still
+  protects the files.
 
 A transaction with an unknown outcome protects only its own files and does not postpone the rest of
 the cleaning. The files of an earlier version of Perper have no writer in their names. They count as
@@ -1295,7 +1345,7 @@ has already passed is refused.
 
 **Rights in S3 by role.** The prefixes are relative to the root of the storage. “Read” includes
 `GetObject` (and `HEAD`) and `ListBucket` for the prefix, “write” is `PutObject`, and “delete” is
-`DeleteObject`.
+`DeleteObject`. For `tables/`, “write” also includes `AbortMultipartUpload`.
 
 | Role | Read | Write | Delete |
 |---|---|---|---|
@@ -1304,6 +1354,12 @@ has already passed is refused.
 | Publisher of an edition (`edition-publisher`) | `tables/`, `leases/*/editions/`, `leases/*/cleanups/` | `leases/*/editions/` | `leases/*/editions/` |
 | Coordinator and workers | `tables/`, `catalog/`, `artifacts/`, `leases/` | `tables/`, `catalog/`, `artifacts/`, `probes/`, `leases/*/pins/`, `leases/*/commits/`, `leases/*/writers/` | `probes/`, `leases/*/pins/`, `leases/*/commits/`, `leases/*/writers/` |
 | Maintenance with `VACUUM` | as the coordinator | as the coordinator, `leases/*/cleanups/` and `leases/*/editions/` | as the coordinator, `tables/`, `leases/*/cleanups/`, `leases/*/editions/` |
+
+Files with rows from 16 MiB upwards are uploaded in parts. If such an upload fails, Perper aborts
+it, so that no parts are left. After a crash of the process or without the right to abort, the parts
+stay until a [lifecycle rule of the
+bucket](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html)
+removes them. Such a rule is recommended.
 
 The publisher of an edition reads `leases/*/cleanups/` to notice a running `VACUUM`. It needs no
 access to `probes/` at all: it checks that the storage refuses to create an object twice with its
@@ -1400,8 +1456,10 @@ subscription of anybody else.
 Live records are delivered in the order in which the partition accepted them. A correction for an
 old key has a new position. A source that permits such corrections describes whether they are
 separate records in the stream or a new version of the history. When history that has already been
-read changes, the reader gets the interval affected, to read it again. A comparison with the largest
-key seen alone would lose the correction.
+read changes, a subscriber gets `Invalidated` with the intervals affected, to read them again
+(§6.2). `enumerate_from` gives records only: it writes such a change to the log of the program and
+goes on, and at a gap it ends with `GapError`. A comparison with the largest key seen alone would
+lose the correction.
 
 **Changing between two captures of one stream.** `CanonicalWriter` publishes one dataset from
 several independent captures. Changing from one to the other requires a proven place:
@@ -1430,19 +1488,44 @@ several independent captures. Changing from one to the other requires a proven p
 
 ### 6.2. When a live record is visible
 
-For a durable dataset, ordinary reading sees the confirmed data. For new live records, a subscriber
-can explicitly ask for early delivery through `subscribe`, with information about the batch, the
-position and the confirmation. The batch is available after the local synchronization that is
-described below. This channel does not wait for the target size, for `flush_interval` or for a write
-to Delta. Catching up with the history stays as in §5.4. `unsubscribe` ends the subscription that it
-belongs to. The ordinary enumerating operations keep the formats of §2.1.
+For a durable dataset, ordinary reading sees the published data. With `subscribe`, a client can also
+get the new live records before they are published. This channel does not wait for the target size,
+for `flush_interval` or for a write to Delta. Catching up with the history stays as in §5.4.
+`unsubscribe` ends the subscription that it belongs to. The ordinary enumerating operations keep the
+formats of §2.1. With `poll_interval`, a subscription follows only the stored table, without early
+delivery, and needs no live source in its process.
 
-| State | Guarantee |
+A subscription gives these events, which are classes in `perper.live`:
+
+| Event | What it says |
 |---|---|
-| Preliminary batch | It has a position and is synchronized to the local journal. It can be recovered after a crash of the process if the disk is available. |
-| Published batch | It has a checked version in Delta. The early subscriber receives a confirmation for the same positions, without the rows being sent again. |
-| Loss before publishing | Perper requests the data from the source again. If it cannot, it reports the gap from the last safe position and invalidates the preliminary results that depend on it. |
+| `Rows` | New records of one partition. A live record that is given at once also has the name of its input. Records from the storage, and those that `ordered` has put in order, have none. |
+| `Watermark` | All inputs of the partition are complete up to this key. It does not say that the records are published. |
+| `Gap` | In these keys, records may be missing for good. It names the input, the symbols and the reason. |
+| `Uncaptured` | Nobody has stored these keys: the capture began later or stood still. |
+| `Invalidated` | Among keys that were already given, the table has changed. It names the intervals and the version. Whoever needs them reads them again. |
+| `Interrupted` | An input has failed and is being started again. |
+| `SplicePending` | The partition is waiting for a change between two captures (§6.1). It is given only with `poll_interval`. |
+| `Ended` | The input of these partitions has ended, and everything from it is published. |
 
+There is no event for each publication: a subscriber is not told which of the records that it got
+early are published by now. Whoever needs to know asks `find_gaps`, or uses only a subscription with
+`poll_interval`. Perper does not follow what a subscriber computes from early records. After a `Gap`
+or `Invalidated`, the subscriber itself decides which of its results no longer hold.
+
+What is left after a crash depends on `LiveConfig` and on the source:
+
+| Setting | Guarantee |
+|---|---|
+| `journal_dir` names a local directory | Every record is synchronized to the journal there before anybody gets it. After a crash of the process, the next capture that finds this directory recovers what was not published. If the disk is lost too, a source with history gives the records again. For any other source, they become a declared gap. |
+| `journal_dir=None` | Allowed only for a source with history. Until they are published, the records are only in memory. After a crash they are read from the source again. |
+
+There is one exception without a journal. For late records with keys that are already published,
+only the process that captures remembers that they still have to be published. With Ray, it is the
+process of the coordinator. If this process is lost, nobody knows of these keys any more, and no gap
+is reported.
+
+The rest of this section describes the capture with a journal.
 The Perper adapter in the live worker keeps and synchronizes the journal, outside the embedded loop.
 The coordinator receives descriptions and positions. The rows are delivered directly from the
 buffer, the journal or the storage. Every batch has a length and a checksum. A write that was
@@ -1453,17 +1536,18 @@ without such space is opened, the space is set aside as soon as it fits into the
 latest after what is published has been released. Until then, the journal accepts no new records,
 and the budget is not exceeded. The journal is released after the publication has been reconciled.
 Losing the machine can destroy unpublished records. Where resistance to that is required, the source
-must support repeated reading, or the adapter confirms receipt only after independent durable
-storage. A result on a preliminary input cannot be confirmed until all its inputs and the revisions
-that belong to them are confirmed. A stream that is not stored itself follows the guarantees of its
-sources.
+must support repeated reading. A result on a preliminary input cannot be confirmed until all its
+inputs and the revisions that belong to them are confirmed. A stream that is not stored itself
+follows the guarantees of its sources.
 
 ### 6.3. Subscribers and limited resources
 
-Every live subscriber keeps the last position that it has processed. On recovery, it may receive
-unconfirmed records again. If it has processed preliminary data, it also keeps the last durably
-confirmed position separately. After a restart, it reconciles from there. An ordinary new
-enumeration from a key includes the whole key.
+Perper does not store the position of a subscriber. While a subscription lasts, it goes on by itself
+after an interruption of the source. An application that has to go on after a restart of its own
+saves the key of the last `Watermark` of each partition and subscribes again from the key after it.
+What it had received beyond this key can come again. A new subscription does not report changes
+among the keys before its start. `corrected_between` finds them between two versions of the table.
+An ordinary new enumeration from a key includes the whole key.
 
 For a live or temporary stream, the worker keeps a common buffer with a limited number of bytes. A
 slow live subscriber catches up from the journal, from Delta or from an input that can be repeated.
@@ -1504,12 +1588,13 @@ position and the reason. Merely exceeding the target size is permitted.
 
 When publishing is delayed, the coordinator limits new assignments of history according to the
 accumulated files, bytes and their age. The workers can slow down the reading of an input that can
-be recovered. The live worker keeps the unpublished batches in the journal up to the disk budget and
-then slows down the source, if possible. Otherwise it records the interruption. A large file and a
-long collecting time by §2.6 can increase the volume to be recovered. Accepting data and publishing
-take precedence over background maintenance.
+be recovered. The live worker keeps the unpublished records in the journal or, without one, in
+memory, up to `unpublished_bytes`. What does not fit is read again from a source with history. For
+any other source, it becomes a declared gap. A large file and a long collecting time by §2.6 can
+increase the volume to be recovered. Background maintenance can delay a publication (§5.5), and the
+records that arrive meanwhile count towards the same limit.
 
-## 7. How the library is accepted
+## 7. How the library is verified
 
 ### 7.1. One implementation in three environments
 
@@ -1529,8 +1614,11 @@ environment.
 
 ### 7.2. Sharing and history
 
-The checks include the application on one machine, clients in a common cluster with workers on
-different machines, and real S3 storage for the durable path.
+The checks include the application on one machine, clients in a common Ray cluster, and storage in
+local directories and on a small S3 server inside the tests. On request, they also run against a
+real service that is compatible with S3. The cluster has two nodes on one machine, and each has
+processes, resources and a directory for its journal of its own. A check on separate machines is a
+goal.
 
 | Check | Expected result |
 |---|---|

@@ -53,7 +53,7 @@ impl TestKey for i64 {
 }
 
 impl TestKey for Name {
-    const ENDS: fn() -> (Self, Self) = || (Name(String::new()), Name("я".repeat(50)));
+    const ENDS: fn() -> (Self, Self) = || (Name(String::new()), Name("\u{44f}".repeat(50)));
     fn array(keys: Vec<Self>) -> ArrayRef {
         Arc::new(StringArray::from_iter_values(keys.iter().map(|key| &key.0)))
     }

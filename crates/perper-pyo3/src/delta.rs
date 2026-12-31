@@ -148,7 +148,8 @@ impl StorageConfig {
     /// An S3-compatible service.
     ///
     /// Without keys the credentials come from the standard `AWS_*` environment
-    /// variables, web identity or instance metadata.
+    /// variables, web identity or instance metadata. The endpoint is stored and
+    /// shown, so one with a user, a password, a query or a fragment is refused.
     #[staticmethod]
     #[pyo3(signature = (bucket, region, *, endpoint = None, allow_http = false, virtual_hosted_style = false, checksum_sha256 = false, conditional_put = true, access_key_id = None, secret_access_key = None, session_token = None, root_prefix = String::new(), access_scope = String::from("default"), cache_dir = None, cache_max_bytes = None, lease_ttl = None))]
     #[allow(clippy::too_many_arguments)]
@@ -184,6 +185,9 @@ impl StorageConfig {
                 .into());
             }
         };
+        if let Some(endpoint) = &endpoint {
+            S3Config::check_endpoint(endpoint, allow_http).map_err(storage_error)?;
+        }
         let s3 = S3Config {
             endpoint,
             allow_http,
