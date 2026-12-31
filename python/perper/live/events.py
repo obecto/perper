@@ -65,7 +65,8 @@ class Gap:
     shard: str
     from_key: int
     to_key: int
-    #: What the shard carries. Other records of the partition are complete.
+    #: What the shard carries. The gap says nothing about other records of the
+    #: partition.
     symbols: tuple[str, ...]
     #: ``reconnect``, ``restart``, ``start``, ``overflow``, ``source``,
     #: ``uncaptured`` or ``switch``.
@@ -281,7 +282,8 @@ class Uncaptured:
 
 @dataclass(frozen=True)
 class Watermark:
-    """Every shard of the partition is complete up to this key."""
+    """Every shard of the partition is complete up to this key, except for
+    declared gaps. This does not say that the records are published."""
 
     partition: str
     through_key: int
@@ -316,8 +318,9 @@ class SplicePending:
 
 @dataclass(frozen=True)
 class Ended:
-    """The source of some partitions has ended, and everything of it is
-    published. Others may go on, and each partition ends once."""
+    """The source of these partitions has ended, and nothing awaits publication.
+    Declared gaps may remain. Other partitions may continue, and each partition
+    ends once."""
 
     partitions: tuple[str, ...]
 

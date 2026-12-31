@@ -48,8 +48,8 @@ class ResourcesUnavailableError(PerperError, TimeoutError):
 class RetrievalError(PerperError, RuntimeError):
     """A source failed. The original error is the ``__cause__``.
 
-    ``safe_through`` is the last key that is published without a gap from the
-    start of the request, or ``None`` when nothing of it is.
+    From the start of the request everything up to ``safe_through`` is covered.
+    It is ``None`` when the start is not. Declared gaps count as covered.
     """
 
     def __init__(

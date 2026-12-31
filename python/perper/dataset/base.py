@@ -394,7 +394,7 @@ class VirtualDataset:
         version: int | None = None,
         input_versions: Mapping[str, int] | None = None,
     ) -> list[tuple[int, int]]:
-        """The ranges of ``[from_key, to_key]`` that are not published.
+        """The ranges of ``[from_key, to_key]`` that are not covered.
 
         Only looks: it writes nothing, reserves nothing, starts no work and does
         not touch the source. ``version`` asks about a fixed version, which has
@@ -412,8 +412,8 @@ class VirtualDataset:
         reader with the same arguments does not wait, it raises
         :class:`~perper.errors.UncoveredError`.
 
-        The keys of a declared gap are published, so they are not here: see
-        :meth:`find_incomplete`.
+        The keys of a declared gap count as covered, although records in them may
+        be lost, so they are not here: see :meth:`find_incomplete`.
         """
         wanted = self._stored_range(*check_keys(from_key, to_key))
         if wanted is None:
@@ -432,9 +432,10 @@ class VirtualDataset:
     ) -> list[tuple[int, int]]:
         """The ranges of ``[from_key, to_key]`` in which records may be missing:
         what :meth:`find_gaps` returns for the same arguments, and the declared
-        gaps of the same version. Outside of them no rows means that the source
-        had none. A gap of an input is not in the answer of a dataset that is
-        computed from it: ask the input too.
+        gaps of the same version. Outside of them this version knows of no loss.
+        That does not prove that every record is stored: a late one may still
+        await its publication. A gap of an input is not in the answer of a dataset
+        that is computed from it: ask the input too.
 
         As in :meth:`find_gaps`, the answer of a dataset that was made from a
         stream with an ``offset`` is about the shifted range. So it can reach
@@ -621,8 +622,9 @@ class VirtualDataset:
         return [EditionLease._of(lease) for lease in found]
 
     async def ensure_data(self, from_key: int, to_key: int) -> None:
-        """Returns when the whole range is published, including the parts that
-        are proven to have no rows."""
+        """Returns when the whole range is covered, including the parts that are
+        proven to have no rows. Declared gaps count as covered: see
+        :meth:`find_incomplete`."""
         wanted = self._stored_range(*check_keys(from_key, to_key))
         if wanted is None:
             return
@@ -773,8 +775,8 @@ class VirtualDataset:
                 pass  # Its leases are gone too.
 
     async def declared_gaps(self) -> list[Gap]:
-        """The published stretches in which live records are missing. For a range
-        together with what is not published, see :meth:`find_incomplete`."""
+        """The published stretches in which live records may be missing. For a
+        range together with what is not covered, see :meth:`find_incomplete`."""
         from perper.live.events import gaps_among
 
         await self.initialize()

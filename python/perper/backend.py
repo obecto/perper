@@ -20,7 +20,8 @@ class Request(Protocol):
     """The interest of one client in a range."""
 
     async def wait(self) -> None:
-        """Returns when the whole range is published. Raises when it cannot be."""
+        """Returns when the whole range is covered. Raises when it cannot be.
+        Declared gaps count as covered."""
 
     async def progress(self) -> None:
         """Returns when more has been published since the last call, or when the

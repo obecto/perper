@@ -1044,7 +1044,8 @@ class _Ordering:
         queue.rows = [rows for rows in rest if rows.batch.num_rows]
 
     async def _finish(self, partition: str) -> AsyncIterator[Any]:
-        """Everything of a source that has ended is published."""
+        """The source of the partition has ended, and nothing awaits publication.
+        Declared gaps may remain."""
         queue = self._queues[partition]
         if queue.dropped is not None:
             async for ready in self._read(partition, queue.dropped):
