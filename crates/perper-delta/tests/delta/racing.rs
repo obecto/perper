@@ -27,6 +27,7 @@ use perper_delta::publisher::PublisherConfig;
 use perper_delta::reader::History;
 use perper_delta::storage::Storage;
 use perper_delta::table::Requirement;
+use perper_delta::terms::Terms;
 use serde_json::Value;
 use tokio::sync::{Barrier, Notify, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
@@ -37,6 +38,7 @@ use crate::s3::S3Server;
 
 const WRITERS: i64 = 12;
 const KEYS: i64 = 10;
+const ROLE: &str = "live/p";
 /// How long the work in the background may go on after the writers.
 const LIMIT: Duration = Duration::from_secs(120);
 
@@ -65,6 +67,8 @@ fn version_of(path: &str) -> Option<u64> {
     name.strip_suffix(".json")?.parse().ok()
 }
 
+/// Every other writer claims a role after its takeover, and publishes under it
+/// together with a fact.
 async fn write_part(
     storage: &Storage,
     writer: i64,
@@ -74,10 +78,20 @@ async fn write_part(
     let definition = definition("race");
     let owner = PublisherConfig::new(format!("writer-{writer}"));
     let mut publisher = take_over::<i64>(storage, &definition, owner).await?;
+    let has_role = writer % 2 == 0;
+    let mut terms = Terms::default();
+    if has_role {
+        terms.claims = publisher.claim(&[(ROLE.into(), None)].into()).await?;
+        terms.facts = [(format!("part/{}", keys.0), Some("done".into()))].into();
+    }
     let id = attempt(&publisher, number);
     let batch = keyed(keys.0..=keys.1);
     let submission = submit(storage, &definition, id, "p", keys, &batch).await;
-    let mut report = publisher.publish(vec![submission]).await?;
+    let mut report = if has_role {
+        publisher.publish_with(&[submission], &terms).await?
+    } else {
+        publisher.publish(vec![submission]).await?
+    };
     report.submissions.remove(0).map(|_| ())
 }
 
@@ -304,12 +318,15 @@ async fn check(reader: &Storage, seen: &[Seen], parts: i64, began: Instant) {
     assert_eq!(transactions.len(), commits.len());
     let mut generation = 0;
     let mut published = 0;
+    let mut claimed = 0;
     for (version, (_, by, operation)) in &commits {
-        if operation == "PERPER TAKEOVER" {
-            generation += 1;
-        } else {
-            assert_eq!(operation, "PERPER PUBLISH");
-            published += 1;
+        match operation.as_str() {
+            "PERPER TAKEOVER" => generation += 1,
+            "PERPER CLAIM" => claimed += 1,
+            other => {
+                assert_eq!(other, "PERPER PUBLISH");
+                published += 1;
+            }
         }
         assert_eq!(*by, generation, "version {version}");
     }
@@ -327,8 +344,16 @@ async fn check(reader: &Storage, seen: &[Seen], parts: i64, began: Instant) {
         .unwrap();
     assert_eq!(gaps, []);
 
-    // An owner that was replaced can write nothing more.
+    // Each claim has made an epoch of its own, and each publication under one
+    // has brought its fact.
     let mut old = acquire(reader, &definition).await;
+    let done = |name: &&String| name.starts_with("part/");
+    let done = old.snapshot().facts().keys().filter(done).count();
+    assert_eq!(done as i64, WRITERS / 2 * parts);
+    let claims = old.claim(&[(ROLE.into(), None)].into()).await.unwrap();
+    assert_eq!(claims[0].epoch, claimed + 1);
+
+    // An owner that was replaced can write nothing more.
     let late = (last + 1, last + KEYS);
     let id = attempt(&old, 1);
     let batch = keyed(late.0..=late.1);
@@ -343,7 +368,7 @@ async fn check(reader: &Storage, seen: &[Seen], parts: i64, began: Instant) {
     );
     println!(
         "{WRITERS} writers in {:.1} s: {} versions with one winner each, {published} publications, \
-         {generation} generations, {} requests to create a version, {lost} refused as \
+         {generation} generations, {claimed} claims, {} requests to create a version, {lost} refused as \
          already existing at {contested} versions, up to {} at one version, {} takeovers or publications fenced",
         began.elapsed().as_secs_f64(),
         commits.len(),

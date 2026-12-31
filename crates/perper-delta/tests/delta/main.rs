@@ -16,6 +16,7 @@ mod racing;
 mod reading;
 mod reconciling;
 mod refreshing;
+mod roles;
 mod s3;
 mod scanning;
 mod types;

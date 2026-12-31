@@ -11,6 +11,7 @@ use perper_delta::maintenance::{MaintenanceConfig, VacuumOptions};
 use perper_delta::publisher::{PartOutcome, Publisher};
 use perper_delta::revision::Revision;
 use perper_delta::service::Facts;
+use perper_delta::terms::Terms;
 use perper_delta::writer::{Reason, Submission};
 
 use tokio::sync::Notify;
@@ -22,6 +23,21 @@ fn facts<const N: usize>(values: [(&str, Option<&str>); N]) -> Facts {
     values
         .map(|(name, value)| (name.to_owned(), value.map(str::to_owned)))
         .collect()
+}
+
+/// Changes facts that have other values now.
+fn change(facts: Facts, expected: Facts) -> Terms {
+    Terms {
+        facts,
+        expected,
+        ..Terms::default()
+    }
+}
+
+/// Sets facts that are absent.
+fn set<const N: usize>(values: [(&str, &str); N]) -> Terms {
+    let values = values.map(|(name, value)| (name, Some(value)));
+    change(facts(values), Facts::new())
 }
 
 fn known(publisher: &Publisher<i64>) -> Vec<(&str, &str)> {
@@ -45,10 +61,10 @@ async fn facts_land_with_the_rows_or_not_at_all() {
         &keyed(0..=9),
     )
     .await;
-    let gap = facts([("gap", Some("[3, 4]")), ("cursor", Some("9"))]);
+    let gap = set([("gap", "[3, 4]"), ("cursor", "9")]);
     let version = publisher.snapshot().version();
     let mut report = publisher
-        .publish_with_facts(std::slice::from_ref(&first), &gap)
+        .publish_with(std::slice::from_ref(&first), &gap)
         .await
         .unwrap();
     assert_eq!(report.version, version + 1);
@@ -57,7 +73,7 @@ async fn facts_land_with_the_rows_or_not_at_all() {
     assert_eq!(known(&publisher), [("cursor", "9"), ("gap", "[3, 4]")]);
 
     // The same call again, as after a lost answer, changes nothing.
-    let report = publisher.publish_with_facts(&[first], &gap).await.unwrap();
+    let report = publisher.publish_with(&[first], &gap).await.unwrap();
     assert_eq!(report.version, version + 1);
 
     // A refused submission takes the facts down with it.
@@ -70,9 +86,11 @@ async fn facts_land_with_the_rows_or_not_at_all() {
         &keyed(0..=8),
     )
     .await;
-    let refused = publisher
-        .publish_with_facts(&[other], &facts([("cursor", Some("10"))]))
-        .await;
+    let moved = change(
+        facts([("cursor", Some("10"))]),
+        facts([("cursor", Some("9"))]),
+    );
+    let refused = publisher.publish_with(&[other], &moved).await;
     assert!(matches!(refused, Err(Error::ConflictingContent { .. })));
     assert_eq!(publisher.snapshot().version(), version + 1);
     assert_eq!(known(&publisher), [("cursor", "9"), ("gap", "[3, 4]")]);
@@ -83,10 +101,10 @@ async fn a_revision_ends_the_gap_it_fills() {
     let world = World::new();
     let definition = definition("A");
     let mut publisher = world.publisher(&definition).await;
-    let gap = facts([("gap", Some("[3, 4]")), ("other", Some("1"))]);
+    let gap = set([("gap", "[3, 4]"), ("other", "1")]);
     let id = attempt(&publisher, 1);
     let first = submit(&world.storage, &definition, id, "p", (0, 9), &keyed(0..=2)).await;
-    let _ = publisher.publish_with_facts(&[first], &gap).await.unwrap();
+    let _ = publisher.publish_with(&[first], &gap).await.unwrap();
     let before = publisher.snapshot().version();
     let late = Revision {
         partition: partition("p"),
@@ -97,12 +115,9 @@ async fn a_revision_ends_the_gap_it_fills() {
         id: PartId(Digest::from_bytes([1; 32])),
         attempt: attempt(&publisher, 2),
     };
-    let filled = facts([("gap", None)]);
+    let filled = change(facts([("gap", None)]), facts([("gap", Some("[3, 4]"))]));
     for already_published in [false, true] {
-        let revised = publisher
-            .publish_revision_with_facts(&late, &filled)
-            .await
-            .unwrap();
+        let revised = publisher.publish_revision(&late, &filled).await.unwrap();
         assert_eq!(revised.already_published, already_published);
         assert_eq!(revised.record.affected, [interval(3, 4)]);
         assert_eq!(publisher.snapshot().version(), before + 1);
@@ -122,10 +137,78 @@ async fn a_revision_ends_the_gap_it_fills() {
     assert!(report.optimize.version.is_some());
     let successor = world.publisher(&definition).await;
     assert_eq!(known(&successor), [("other", "1")]);
-    let refused = publisher
-        .publish_with_facts(&[], &facts([("other", Some("2"))]))
-        .await;
+    let refused = publisher.publish_with(&[], &set([("new", "2")])).await;
     assert!(matches!(refused, Err(Error::Fenced { .. })));
+}
+
+/// A value that was computed from another one than the table has now would
+/// undo what somebody else has published.
+#[tokio::test]
+async fn a_fact_is_replaced_only_when_its_earlier_value_is_known() {
+    let world = World::new();
+    let definition = definition("A");
+    let mut publisher = world.publisher(&definition).await;
+    let id = attempt(&publisher, 1);
+    let first = submit(&world.storage, &definition, id, "p", (0, 9), &keyed(0..=9)).await;
+    let old = set([("a", "1"), ("b", "1")]);
+    let version = publisher.publish_with(&[], &old).await.unwrap().version;
+    let refused = [
+        // The new values, what they were computed from, and the difference.
+        (facts([("a", Some("2"))]), facts([]), ("a", None, Some("1"))),
+        (facts([("a", None)]), facts([]), ("a", None, Some("1"))),
+        (
+            facts([("a", Some("2"))]),
+            facts([("a", Some("0"))]),
+            ("a", Some("0"), Some("1")),
+        ),
+        (
+            facts([("a", Some("2"))]),
+            facts([("a", None)]),
+            ("a", None, Some("1")),
+        ),
+        (
+            facts([("c", Some("2"))]),
+            facts([("c", Some("1"))]),
+            ("c", Some("1"), None),
+        ),
+        // Facts that only have to stay, the first by name.
+        (
+            facts([("c", Some("1"))]),
+            facts([("b", None), ("d", Some("1"))]),
+            ("b", None, Some("1")),
+        ),
+        (
+            facts([("a", Some("2")), ("c", Some("1"))]),
+            facts([("a", Some("1")), ("b", Some("2"))]),
+            ("b", Some("2"), Some("1")),
+        ),
+    ];
+    let submission = std::slice::from_ref(&first);
+    for (new, computed_from, difference) in refused {
+        let terms = change(new, computed_from);
+        let result = publisher.publish_with(submission, &terms).await;
+        let Err(Error::FactChanged {
+            name,
+            expected,
+            found,
+        }) = &result
+        else {
+            panic!("{terms:?}: {result:?}");
+        };
+        let found = (name.as_str(), expected.as_deref(), found.as_deref());
+        assert_eq!(found, difference);
+    }
+    assert_eq!(publisher.refresh().await.unwrap().version(), version);
+
+    // An absent fact needs no word, and neither does the value it has.
+    let new = facts([("a", Some("2")), ("b", Some("1")), ("c", Some("1"))]);
+    let terms = change(new, facts([("a", Some("1")), ("d", None)]));
+    for _ in 0..2 {
+        let report = publisher.publish_with(submission, &terms).await.unwrap();
+        // The second time the earlier value is gone, by this very transaction.
+        assert_eq!(report.version, version + 1);
+        assert_eq!(known(&publisher), [("a", "2"), ("b", "1"), ("c", "1")]);
+    }
 }
 
 #[tokio::test]
@@ -187,12 +270,11 @@ impl Overtaken {
     }
 
     async fn publish(&mut self) -> perper_delta::Result<u64> {
-        let state = facts([("capture", Some("incoming"))]);
-        let publishing = self.publisher.publish_with_facts_before(
-            &self.submissions,
-            &state,
-            Some(self.deadline),
-        );
+        let state = Terms {
+            deadline: Some(self.deadline),
+            ..set([("capture", "incoming")])
+        };
+        let publishing = self.publisher.publish_with(&self.submissions, &state);
         publishing.await.map(|report| report.version)
     }
 }
@@ -222,12 +304,12 @@ async fn a_transaction_is_given_up_at_its_deadline() {
         } = overtaken;
         let version = publisher.refresh().await.unwrap().version();
         assert!(known(&publisher).is_empty());
-        let kept = facts([("capture", Some("outgoing"))]);
         let later = Deadline::at(SystemTime::now() + Duration::from_secs(60));
-        let report = publisher
-            .publish_with_facts_before(&submissions, &kept, Some(later))
-            .await
-            .unwrap();
+        let kept = Terms {
+            deadline: Some(later),
+            ..set([("capture", "outgoing")])
+        };
+        let report = publisher.publish_with(&submissions, &kept).await.unwrap();
         assert_eq!(report.version, version + 1);
         assert_eq!(known(&publisher), [("capture", "outgoing")]);
     }

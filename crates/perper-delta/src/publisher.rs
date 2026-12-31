@@ -12,7 +12,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::catalog::{CatalogCopy, DatasetDefinition};
-use crate::clock::Deadline;
+use crate::clock::{Deadline, bound_by};
 use crate::codec::DurableKey;
 use crate::commit::{Outcome, Transaction, persist_version};
 use crate::error::{Error, Result};
@@ -30,6 +30,7 @@ use crate::table::{
     COORDINATOR_KEY, DEFAULT_RETENTION, GENERATION_KEY, KEY_COLUMN_KEY, RETENTION_KEY, Requirement,
     SCHEMA_KEY, STREAM_KEY, Snapshot,
 };
+use crate::terms::Terms;
 use crate::writer::{Submission, slice_rows};
 
 /// How a coordinator publishes.
@@ -311,9 +312,10 @@ impl<K: DurableKey> Publisher<K> {
     fn fenced(&self, generation: u64) -> Error {
         let owner = &self.snapshot.raw().meta;
         Error::Fenced {
-            generation,
+            role: None,
+            epoch: generation,
             current: owner.generation,
-            owner: owner.coordinator_id.clone(),
+            holder: Some(owner.coordinator_id.clone()),
         }
     }
 
@@ -347,7 +349,7 @@ impl<K: DurableKey> Publisher<K> {
     }
 
     /// The same, unless the deadline passes before the request is sent.
-    async fn commit_before(
+    pub(crate) async fn commit_before(
         &mut self,
         operation: &'static str,
         actions: Vec<Action>,
@@ -450,8 +452,7 @@ impl<K: DurableKey> Publisher<K> {
                 }
             }
             if !batch.parts.is_empty() {
-                let version = self.snapshot.version() + 1;
-                let actions = self.publication(batch, version, &Facts::new()).await?;
+                let actions = self.publication(batch, &Facts::new()).await?;
                 if self.commit("PERPER PUBLISH", actions).await? == Outcome::VersionTaken {
                     lost_races += 1;
                     if lost_races >= self.config.max_commit_attempts {
@@ -482,35 +483,25 @@ impl<K: DurableKey> Publisher<K> {
     /// Publishes submissions and facts together in one transaction, or nothing.
     ///
     /// What an earlier call has published is left out, so a call can be
-    /// repeated when its outcome is not known. A rejected submission is
-    /// returned as the error.
-    pub async fn publish_with_facts(
+    /// repeated when its outcome is not known. When everything is there, it
+    /// succeeds without looking at the roles and the expected facts: they may
+    /// have changed since. Otherwise a role that was taken over ends the call
+    /// with [`Error::Fenced`], and another value of a fact with
+    /// [`Error::FactChanged`]. A rejected submission is returned as the error.
+    ///
+    /// After the deadline the call ends with [`Error::DeadlinePassed`], also
+    /// when it is still reading, comparing or uploading.
+    pub async fn publish_with(
         &mut self,
         submissions: &[Submission<K>],
-        facts: &Facts,
-    ) -> Result<PublishReport<K>> {
-        self.publish_with_facts_before(submissions, facts, None)
-            .await
-    }
-
-    /// The same, but the transaction is only sent before the deadline.
-    /// Afterwards the call ends with [`Error::DeadlinePassed`], also when it is
-    /// still reading, comparing or uploading.
-    pub async fn publish_with_facts_before(
-        &mut self,
-        submissions: &[Submission<K>],
-        facts: &Facts,
-        deadline: Option<Deadline>,
+        terms: &Terms,
     ) -> Result<PublishReport<K>> {
         for _ in 0..self.config.max_commit_attempts {
-            let assembling = self.assemble(submissions, facts);
-            let (outcomes, actions) = match &deadline {
-                Some(deadline) => deadline.bound(assembling).await?,
-                None => assembling.await?,
-            };
+            let assembling = self.assemble(submissions, terms);
+            let (outcomes, actions) = bound_by(terms.deadline, assembling).await?;
             if let Some(actions) = actions {
                 let outcome = self
-                    .commit_before("PERPER PUBLISH", actions, deadline)
+                    .commit_before("PERPER PUBLISH", actions, terms.deadline)
                     .await?;
                 if outcome == Outcome::VersionTaken {
                     continue;
@@ -526,14 +517,24 @@ impl<K: DurableKey> Publisher<K> {
         Err(self.contention())
     }
 
-    /// Checks submissions and facts against the latest version. Returns the
+    /// Checks submissions and terms against the latest version. Returns the
     /// outcomes and the log entries, if there is anything new.
     async fn assemble(
         &mut self,
         submissions: &[Submission<K>],
-        facts: &Facts,
+        terms: &Terms,
     ) -> Result<(Vec<Result<Vec<PartOutcome<K>>>>, Option<Vec<Action>>)> {
         self.refresh().await?;
+        let any_input = Requirement::default();
+        let mut parts = submissions.iter().flat_map(|submission| &submission.parts);
+        let is_there = self.snapshot.new_facts(&terms.facts).is_empty()
+            && parts.all(|part| {
+                let covered = self.snapshot.accepted_coverage(&part.partition, &any_input);
+                covered.uncovered_within(&part.interval).is_empty()
+            });
+        if !is_there {
+            self.check_terms(terms)?;
+        }
         let mut batch = Batch::default();
         let mut outcomes = Vec::new();
         for submission in submissions {
@@ -542,26 +543,28 @@ impl<K: DurableKey> Publisher<K> {
                     "two submissions of one transaction have the same keys".into(),
                 ));
             }
-            let prepared = self.prepare(submission).await?;
+            let prepared = match self.prepare(submission).await {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    // Something else is there. Who has lost a role learns that first.
+                    self.check_terms(terms)?;
+                    return Err(error);
+                }
+            };
             batch.add(&prepared);
             outcomes.push(Ok(prepared.outcomes));
         }
-        if batch.parts.is_empty() && self.snapshot.new_facts(facts).is_empty() {
+        if is_there {
             return Ok((outcomes, None));
         }
-        let version = self.snapshot.version() + 1;
-        let actions = self.publication(batch, version, facts).await?;
+        let actions = self.publication(batch, &terms.facts).await?;
         Ok((outcomes, Some(actions)))
     }
 
     /// The log entries of a publication: files, service records and, with the
     /// first coverage, the descriptor of the dataset.
-    async fn publication(
-        &self,
-        batch: Batch<K>,
-        version: u64,
-        facts: &Facts,
-    ) -> Result<Vec<Action>> {
+    pub(crate) async fn publication(&self, batch: Batch<K>, facts: &Facts) -> Result<Vec<Action>> {
+        let version = self.snapshot.version() + 1;
         let mut records: Vec<ServiceRecord<K>> = Vec::new();
         if !batch.parts.is_empty() && self.snapshot.descriptor().is_none() {
             let descriptor = self.definition.describe(self.snapshot.table_id())?;
@@ -928,7 +931,7 @@ struct Prepared<K> {
 }
 
 /// What goes into the next transaction.
-struct Batch<K> {
+pub(crate) struct Batch<K> {
     parts: Vec<Part<K>>,
     files: Vec<DataFile<K>>,
 }

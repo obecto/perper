@@ -140,6 +140,17 @@ pub struct Deadline {
     limit: Duration,
 }
 
+/// Drives what comes before a transaction until its deadline, if it has one.
+pub(crate) async fn bound_by<T>(
+    deadline: Option<Deadline>,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    match deadline {
+        Some(deadline) => deadline.bound(work).await,
+        None => work.await,
+    }
+}
+
 impl Deadline {
     /// A time of the wall clock. When that clock is set back afterwards, the
     /// monotonic one still counts.

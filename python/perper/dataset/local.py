@@ -11,6 +11,7 @@ their calls there. When that loop ends, they move to a new run of their own.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import itertools
 import logging
@@ -45,6 +46,7 @@ from perper.errors import (
     ConfigurationError,
     ConflictingContentError,
     CoordinatorError,
+    FactChangedError,
     FencedError,
     InvalidInputError,
     PerperError,
@@ -55,13 +57,22 @@ from perper.errors import (
 )
 from perper._frames import int_key
 from perper.live.config import LiveConfig
-from perper.live.events import Gap, Losses, add_gap, fact_name, fills_among, gaps_among
+from perper.live.events import (
+    Gap,
+    Losses,
+    add_gap,
+    fact_name,
+    fills_among,
+    gaps_among,
+    partitions_of,
+)
 from perper.live.hub import (
     LiveHub,
     LiveRest,
     LiveTerms,
     ShardReport,
     covered_parts,
+    live_role,
     private_client,
 )
 from perper.live.identity import row_names
@@ -115,6 +126,9 @@ class LocalBackend:
         self._guard = threading.Lock()
         # The measurements of each dataset, over all of its runs.
         self._measures: dict[Any, Measures] = {}
+        # The live roles of each dataset that others have taken over. They are not claimed
+        # again from here, or two processes would take them from each other forever.
+        self._lost: dict[Any, dict[str, FencedError]] = {}
 
     async def open_request(
         self, dataset: VirtualDataset, from_key: int, to_key: int
@@ -174,6 +188,7 @@ class LocalBackend:
                 return earlier
             measures = self._measures.setdefault(key, Measures())
             run = self._runs[key] = self._new_run(dataset, remove, measures)
+            run.lost = self._lost.setdefault(key, {})
             return run
 
     def _new_run(
@@ -474,6 +489,11 @@ class _Run:
         self._keepers: set[Any] = set()
         self._live = None
         self._shards: _core.LiveAssignmentTable | None = None
+        #: The partitions that are captured here, and the claims of their roles.
+        self._captured: set[str] = set()
+        self._claims: dict[str, _core.RoleClaim] = {}
+        #: Who has taken over which partition, also from the runs before.
+        self.lost: dict[str, FencedError] = {}
         self._late_attempts = itertools.count(1)
         self._upkeep: Upkeep | None = None
         self._service: ServiceFiles | None = None
@@ -1039,10 +1059,11 @@ class _Run:
         submissions: list[_core.Submission],
         arrived: list[float],
         facts: Mapping[str, str | None] | None = None,
+        **conditions: Any,
     ) -> _core.PublishReport:
         begin, report = time.monotonic(), None
         try:
-            report = await self._publisher.publish(submissions, facts)
+            report = await self._publisher.publish(submissions, facts, **conditions)
         finally:
             self.measures.published(submissions, arrived, begin, report)
         await self._count_publisher()
@@ -1144,6 +1165,7 @@ class _Run:
             if name in shards
         }
         partitions = {partition for shard in shards.values() for partition in shard.partitions}
+        self._captured |= partitions
         covered = await self.covered(sorted(partitions))
         # It stays here until the new hub says what is done of it. A lost hub may have
         # taken it over from others before.
@@ -1162,7 +1184,29 @@ class _Run:
         known = {} if self._publisher is None else (await self._publisher.snapshot()).facts
         gaps, fills = gaps_among(known).values(), fills_among(known).values()
         found = tuple(gaps), tuple(fills), tuple(earlier)
-        return LiveTerms(attempts, covered, self._writer.id, rest, *found)
+        lost = {name: error for name, error in self.lost.items() if name in partitions}
+        return LiveTerms(attempts, covered, self._writer.id, rest, *found, lost)
+
+    async def _claims_of(self, partitions: Iterable[str]) -> list[_core.RoleClaim]:
+        """The claims to publish something of these partitions. The first time the roles
+        of all captured ones are claimed, and not when the capture begins, because it
+        also begins while the storage does not answer."""
+        for partition in partitions:
+            if partition in self.lost:
+                raise copy.copy(self.lost[partition])
+        if not self._claims.keys() >= set(partitions):
+            wanted = self._captured - self._claims.keys() - self.lost.keys()
+            roles = {live_role(partition): partition for partition in wanted}
+            claims = await self._publisher.claim(dict.fromkeys(roles))
+            self._claims |= {roles[claim.role]: claim for claim in claims}
+        return [self._claims[partition] for partition in partitions]
+
+    def _saw_fence(self, error: FencedError) -> None:
+        """Remembers whose role somebody else has now."""
+        self.counts["fences"] += 1
+        for partition in [p for p in self._claims if live_role(p) == error.role]:
+            del self._claims[partition]
+            self.lost[partition] = copy.copy(error)  # Without what the traceback holds.
 
     async def being_read(self, from_key: int, to_key: int) -> list[tuple[int, int]]:
         # What was read completely is only pending until its commit is confirmed.
@@ -1254,26 +1298,40 @@ class _Run:
                             f"{'it is published' if is_earlier else 'its shards have reached'} "
                             f"through {through}"
                         )
-            facts = await self._add_gaps(facts)
-            if not submissions and not facts:
-                return (await self._publisher.snapshot()).version  # All of it is there.
-            try:
-                report = await self._publish(submissions, [arrived] * len(submissions), facts)
-            except FencedError:
-                self.counts["fences"] += 1
-                raise
+            concerned = {name for name, *_ in parts} | {*partitions_of(facts, self._captured)}
+            claims = await self._claims_of(sorted(concerned))
+            while True:
+                snapshot = await self._publisher.snapshot()
+                added = self._add_gaps(facts, snapshot.facts)
+                if not submissions and not added:
+                    return snapshot.version  # All of it is there.
+                try:
+                    report = await self._publish(
+                        submissions,
+                        [arrived] * len(submissions),
+                        added,
+                        expected={name: snapshot.facts.get(name) for name in added},
+                        claims=claims,
+                    )
+                    break
+                except FactChangedError:  # Somebody has filled or declared some.
+                    continue
+                except FencedError as error:
+                    self._saw_fence(error)
+                    raise
             await self._observe([])
             return report.version
 
-    async def _add_gaps(self, facts: Mapping[str, str | None]) -> dict[str, str | None]:
+    def _add_gaps(
+        self, facts: Mapping[str, str | None], there: Mapping[str, str]
+    ) -> dict[str, str | None]:
         """The facts without the parts of gaps that the table has already, or that
         were filled since the hub has declared them. What is declared stays as it
-        is until somebody fills it."""
+        is until somebody fills it. ``there`` are the facts of the table."""
         declared = gaps_among(facts)
         added = {name: text for name, text in facts.items() if name not in declared}
         if not declared:
             return added
-        there = (await self._publisher.snapshot()).facts
         known = gaps_among(there)
         losses = Losses(known.values(), fills_among(there).values())
         for part in [part for gap in declared.values() for part in losses.declare(gap)]:
@@ -1289,7 +1347,12 @@ class _Run:
     ) -> int:
         async with self._publishing:
             self._check_reports(reports)
-            return await self._add_rows(partition, rows, positions, {})
+            claims = await self._claims_of([partition])
+            try:
+                return await self._add_rows(partition, rows, positions, {}, claims=claims)
+            except FencedError as error:
+                self._saw_fence(error)
+                raise
 
     async def add_late(
         self,
@@ -1307,11 +1370,20 @@ class _Run:
         [rows] = table.combine_chunks().to_batches()
         parts: list[Gap] = []
         async with self._publishing:
-            if filled is None:
-                positions = [f"{name}.{index}" for index in range(rows.num_rows)]
-                version = await self._add_rows(partition, rows, positions, facts)
-            else:
-                parts, version = await self._fill(filled, rows, facts)
+            while True:
+                try:
+                    if filled is not None:
+                        parts, version = await self._fill(filled, rows, facts)
+                    else:
+                        there = (await self._publisher.snapshot()).facts
+                        expected = {fact: there.get(fact) for fact in facts}
+                        positions = [f"{name}.{index}" for index in range(rows.num_rows)]
+                        version = await self._add_rows(
+                            partition, rows, positions, facts, expected=expected
+                        )
+                    break
+                except FactChangedError:  # Somebody else has changed one of them.
+                    continue
         await self._tell_live(partition, version, parts)
         return version
 
@@ -1358,11 +1430,14 @@ class _Run:
                 new.append(index)
         if identity:
             new = await self._not_stored(snapshot, gap.partition, rows)
+        expected = {name: snapshot.facts.get(name) for name in facts}
         if new:
             positions = [positions[index] for index in new]
-            await self._add_rows(gap.partition, rows.take(new), positions, facts)
+            await self._add_rows(
+                gap.partition, rows.take(new), positions, facts, expected=expected
+            )
         elif facts:
-            await self._publish([], [], facts)
+            await self._publish([], [], facts, expected=expected)
             await self._observe([])
         return parts, (await self._publisher.snapshot()).version
 
@@ -1433,12 +1508,13 @@ class _Run:
         rows: pa.RecordBatch,
         positions: list[str],
         facts: Mapping[str, str | None],
+        **conditions: Any,
     ) -> int:
         number = LATE_ATTEMPTS + next(self._late_attempts)
         name = hashlib.sha256("\n".join([partition, *positions]).encode()).digest()
         attempt = _core.AttemptId(self._publisher.generation, number)
         record, was_there = await self._publisher.publish_revision(
-            partition, rows, positions, attempt, name, facts=dict(facts)
+            partition, rows, positions, attempt, name, facts=dict(facts), **conditions
         )
         self.counts["revisions"] += not was_there
         await self._count_publisher()

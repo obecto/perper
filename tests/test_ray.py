@@ -7,6 +7,7 @@ to one that runs already.
 import asyncio
 import hashlib
 import itertools
+import json
 import os
 import signal
 import time
@@ -1270,6 +1271,50 @@ def test_a_partition_waits_for_all_of_its_shards(desk):
         assert set(status["shards"]) == {"a", "b", "c"}
         assert status["partitions"]["x"]["watermark"] == 4
         await listener.close()
+
+    run(main())
+
+
+def test_the_other_partitions_go_on_when_one_is_taken_over(desk):
+    """The process with the live input learns of it from the coordinator, which
+    remembers it for the next one."""
+    role = "role/live%2Fx"
+
+    def take_over(coordinator):
+        [current] = coordinator._runs._runs.values()
+
+        async def publish():
+            snapshot = await current._publisher.refresh()
+            held = json.dumps({"epoch": 2, "holder": "f" * 32})
+            await current._publisher.publish(
+                [], {role: held}, expected={role: snapshot.facts[role]}
+            )
+
+        # Ray calls this outside of the loop of the coordinator.
+        asyncio.run_coroutine_threadsafe(publish(), current._loop).result(20)
+
+    async def main():
+        dataset = feed(desk, backend(live(desk), idle_timeout=30), shards={"a": "x y"})
+        every, own = await listen(dataset), await listen(dataset, partitions=["y"])
+        await until(lambda: desk.of("live"), 40)
+        desk.send("a", ["x", 1, 1], ["y", 2, 2], 5)
+        await until(lambda: published_to(dataset, 5, "x"))
+        await until(lambda: published_to(dataset, 5, "y"))
+        await coordinator_of(dataset).__ray_call__.remote(take_over)
+        desk.send("a", ["x", 11, 11], ["y", 12, 12], 15)
+        # The next subscription to it is refused.
+        for ended in (every.task, dataset.subscribe()):
+            with pytest.raises(FencedError) as caught:
+                async with asyncio.timeout(20):
+                    await ended
+            error = caught.value
+            assert (error.role, error.epoch, error.holder) == ("live/x", 1, "f" * 32)
+        await every.subscription.close()
+        await until(lambda: published_to(dataset, 15, "y"))
+        await own.until(lambda l: l.seqs == [2, 12])
+        assert await covered(dataset, "x") == [(1, 5)]
+        assert json.loads((await dataset._snapshot(pins=False)).facts[role])["epoch"] == 2
+        await own.close()
 
     run(main())
 

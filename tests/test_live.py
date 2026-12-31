@@ -927,7 +927,8 @@ def test_a_late_row_is_a_revision_and_no_live_record(tmp_path):
                 key = 100
             await reader.until(lambda l, n=number: len(l.of(Invalidated)) == n + 1)
             snapshot = await dataset._snapshot()
-            assert snapshot.version == before + 1
+            # The first publication of a capture comes after the claim of its role.
+            assert snapshot.version == before + (2 if number == 0 else 1)
             [record] = snapshot.revisions_since(before)
             assert [i.as_closed() for i in record.affected] == [(key, key)]
             assert await covered(dataset) == [(100, 100)]

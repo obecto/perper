@@ -31,6 +31,7 @@ use perper_delta::service::{
     Attempt, Change, CoverageRecord, Facts, InputRef, RevisionRecord as CoreRevision,
 };
 use perper_delta::table::{self, Requirement};
+use perper_delta::terms::{self, Terms};
 use perper_delta::writer::{Assignment, HistoryWriter, Proof, WriterOptions};
 use perper_delta::{artifacts, catalog, config, publisher, revision, storage, writer};
 use pyo3::IntoPyObjectExt;
@@ -1740,6 +1741,55 @@ pub(crate) struct PublisherStats {
     last: Option<(&'static str, u64, u64, u64, f64)>,
 }
 
+/// A role as one writer has claimed it.
+#[pyclass(module = "perper._core", frozen, eq, from_py_object)]
+#[derive(Clone, PartialEq)]
+pub(crate) struct RoleClaim(terms::RoleClaim);
+
+#[pymethods]
+impl RoleClaim {
+    /// The role.
+    #[getter]
+    fn role(&self) -> &str {
+        &self.0.role
+    }
+
+    /// How many times it had changed hands by then, this time included.
+    #[getter]
+    fn epoch(&self) -> u64 {
+        self.0.epoch
+    }
+
+    /// The name of the writer that claimed it.
+    #[getter]
+    fn holder(&self) -> String {
+        self.0.holder.to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RoleClaim(role={:?}, epoch={}, holder={:?})",
+            self.0.role,
+            self.0.epoch,
+            self.holder()
+        )
+    }
+}
+
+fn terms(
+    facts: Option<Facts>,
+    expected: Option<Facts>,
+    claims: Vec<RoleClaim>,
+    deadline: Option<Deadline>,
+) -> Terms {
+    Terms {
+        facts: facts.unwrap_or_default(),
+        expected: expected.unwrap_or_default(),
+        claims: claims.into_iter().map(|claim| claim.0).collect(),
+        deadline,
+    }
+}
+
 /// The only writer of a table while it holds the current generation.
 #[pyclass(module = "perper._core", frozen, skip_from_py_object)]
 pub(crate) struct Publisher {
@@ -1857,24 +1907,52 @@ impl Publisher {
         })
     }
 
+    /// Claims roles in one transaction, all or none. Each comes with the epoch
+    /// after which it is claimed: 0 when nobody has had it, `None` whatever the
+    /// last one is. With another last epoch this raises `FencedError` for the
+    /// first such role.
+    ///
+    /// Claiming a role that this writer still holds changes nothing. After a lost
+    /// answer, a repeated claim with `None` also takes the role back from whoever
+    /// has claimed it since. With a number it raises `FencedError` then.
+    fn claim<'py>(&self, py: Python<'py>, roles: BTreeMap<String, Option<u64>>) -> Awaitable<'py> {
+        let publisher = Arc::clone(&self.publisher);
+        change(py, async move {
+            let mut publisher = publisher.lock().await;
+            let claims = publisher.claim(&roles).await.map_err(storage_error)?;
+            Ok(claims.into_iter().map(RoleClaim).collect::<Vec<_>>())
+        })
+    }
+
     /// Publishes submissions, as many as possible in one transaction. An error
     /// leaves the outcome open: publishing the same submissions again
     /// recognizes what did land.
     ///
-    /// With `facts`, everything lands in one transaction or nothing does, and
-    /// a refused submission is raised. `None` as a value ends a fact.
+    /// With any of the other arguments, everything lands in one transaction or
+    /// nothing does, and a refused submission is raised:
     ///
-    /// `commit_before` are seconds since the epoch. It asks for one transaction
-    /// too, which is not sent any more from that time on.
-    #[pyo3(signature = (submissions, facts = None, *, commit_before = None))]
+    /// - `facts` are new values by name, `None` ends one. A fact that has another
+    ///   value now raises `FactChangedError`, unless that value is `expected`;
+    /// - `expected` are values by name that must still hold, `None` for a fact
+    ///   that must be absent;
+    /// - `claims` are roles that this writer must still have, or `FencedError`;
+    /// - `commit_before` are seconds since the epoch. The transaction is not sent
+    ///   any more from that time on.
+    #[pyo3(signature = (submissions, facts = None, *, expected = None, claims = Vec::new(), commit_before = None))]
+    #[allow(clippy::too_many_arguments)]
     fn publish<'py>(
         &self,
         py: Python<'py>,
         submissions: Vec<Submission>,
         facts: Option<Facts>,
+        expected: Option<Facts>,
+        claims: Vec<RoleClaim>,
         commit_before: Option<f64>,
     ) -> Awaitable<'py> {
         let deadline = deadline("commit_before", commit_before)?;
+        let is_free =
+            facts.is_none() && expected.is_none() && claims.is_empty() && deadline.is_none();
+        let terms = (!is_free).then(|| terms(facts, expected, claims, deadline));
         let publisher = Arc::clone(&self.publisher);
         let submissions = submissions.into_iter().map(|submission| submission.0);
         let submissions: Vec<_> = submissions.collect();
@@ -1887,13 +1965,9 @@ impl Publisher {
                     .map_err(storage_error)?,
                 None => publisher.lock().await,
             };
-            let report = if facts.is_none() && deadline.is_none() {
-                publisher.publish(submissions).await
-            } else {
-                let facts = facts.unwrap_or_default();
-                publisher
-                    .publish_with_facts_before(&submissions, &facts, deadline)
-                    .await
+            let report = match terms {
+                Some(terms) => publisher.publish_with(&submissions, &terms).await,
+                None => publisher.publish(submissions).await,
             };
             drop(publisher);
             // Nobody has to wait for the entry in the catalog, except the end of
@@ -1905,11 +1979,11 @@ impl Publisher {
 
     /// Adds late rows to keys that are already published, in one transaction
     /// with `facts`. Returns the record of the change and whether it had been
-    /// published before.
+    /// published before. The other arguments are those of `publish`.
     ///
     /// The rows are ordered by key. A row is recognized by its position in the
     /// source, `id` are the 32 bytes that name this set of rows.
-    #[pyo3(signature = (partition, rows, source_positions, attempt, id, *, facts = None))]
+    #[pyo3(signature = (partition, rows, source_positions, attempt, id, *, facts = None, expected = None, claims = Vec::new()))]
     #[allow(clippy::too_many_arguments)]
     fn publish_revision<'py>(
         &self,
@@ -1920,6 +1994,8 @@ impl Publisher {
         attempt: AttemptId,
         id: &[u8],
         facts: Option<Facts>,
+        expected: Option<Facts>,
+        claims: Vec<RoleClaim>,
     ) -> Awaitable<'py> {
         let publisher = Arc::clone(&self.publisher);
         let revision = revision::Revision {
@@ -1931,11 +2007,11 @@ impl Publisher {
             id: ids::PartId(digest_from_bytes(id)?),
             attempt: written_by(self.writer, attempt),
         };
-        let facts = facts.unwrap_or_default();
+        let terms = terms(facts, expected, claims, None);
         change(py, async move {
             let mut publisher = publisher.lock().await;
             let revised = publisher
-                .publish_revision_with_facts(&revision, &facts)
+                .publish_revision(&revision, &terms)
                 .await
                 .map_err(storage_error)?;
             Ok((revision_record(&revised.record), revised.already_published))
@@ -1949,13 +2025,15 @@ impl Publisher {
     /// The submission has exactly one interval; without rows this becomes
     /// empty. `based_on` is the version the new rows were computed from: a later
     /// change of the interval refuses them. `id` are the 32 bytes that name this
-    /// correction.
+    /// correction. `claims` are those of `publish`.
+    #[pyo3(signature = (submission, based_on, id, *, claims = Vec::new()))]
     fn replace_interval<'py>(
         &self,
         py: Python<'py>,
         submission: Submission,
         based_on: u64,
         id: &[u8],
+        claims: Vec<RoleClaim>,
     ) -> Awaitable<'py> {
         let publisher = Arc::clone(&self.publisher);
         let correction = revision::Correction {
@@ -1963,10 +2041,11 @@ impl Publisher {
             based_on,
             submission: submission.0,
         };
+        let terms = terms(None, None, claims, None);
         change(py, async move {
             let mut publisher = publisher.lock().await;
             let revised = publisher
-                .replace_interval(&correction)
+                .replace_interval(&correction, &terms)
                 .await
                 .map_err(storage_error)?;
             Ok((revision_record(&revised.record), revised.already_published))

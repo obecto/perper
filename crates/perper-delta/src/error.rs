@@ -50,17 +50,27 @@ pub enum Error {
     /// The dataset has no table yet.
     #[error("{0} has no published table")]
     Uninitialized(LogicalStreamId),
-    /// Another coordinator owns the table.
-    #[error(
-        "generation {generation} no longer owns the table: generation {current} of `{owner}` does"
-    )]
+    /// Another holder has the role, or the whole table.
+    #[error("{}", describe_fence(.role.as_deref(), *.epoch, *.current, .holder.as_deref()))]
     Fenced {
-        /// The generation that tried to publish.
-        generation: u64,
-        /// The generation recorded in the table.
+        /// The role. `None` stands for the table and its generation.
+        role: Option<String>,
+        /// The epoch that was offered.
+        epoch: u64,
+        /// The epoch recorded in the table, or 0 when nobody has had the role.
         current: u64,
-        /// The coordinator recorded in the table.
-        owner: String,
+        /// Who is recorded there.
+        holder: Option<String>,
+    },
+    /// A fact has another value than the publication was computed from.
+    #[error("the fact `{name}` is {}, not {}", in_words(.found), in_words(.expected))]
+    FactChanged {
+        /// The name of the fact.
+        name: String,
+        /// The value it had to have. `None` when it had to be absent.
+        expected: Option<String>,
+        /// The value it has.
+        found: Option<String>,
     },
     /// The same keys were already published with other content.
     #[error("conflicting content for {interval} of partition `{partition}`: {reason}")]
@@ -143,6 +153,18 @@ pub enum Error {
     /// A blocking task was cancelled or panicked.
     #[error(transparent)]
     Task(#[from] tokio::task::JoinError),
+}
+
+fn describe_fence(role: Option<&str>, epoch: u64, current: u64, holder: Option<&str>) -> String {
+    let what = role.map_or("the table".into(), |role| format!("the role `{role}`"));
+    let holder = holder.map_or("nobody".into(), |holder| format!("`{holder}`"));
+    format!("epoch {epoch} does not have {what}: the last one is {current} of {holder}")
+}
+
+fn in_words(value: &Option<String>) -> String {
+    value
+        .as_ref()
+        .map_or("absent".into(), |value| format!("`{value}`"))
 }
 
 impl Error {

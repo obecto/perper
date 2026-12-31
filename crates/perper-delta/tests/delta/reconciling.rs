@@ -11,6 +11,7 @@ use perper_delta::catalog::DatasetDefinition;
 use perper_delta::publisher::{PartOutcome, Publisher, PublisherConfig};
 use perper_delta::revision::{Correction, Revision};
 use perper_delta::service::{Attempt, InputRef, Part};
+use perper_delta::terms::Terms;
 use perper_delta::writer::{Proof, Submission, WriterOptions};
 
 use crate::common::*;
@@ -140,12 +141,18 @@ async fn late_rows_are_recognized_however_a_retry_groups_them() {
     let four = (3, 4.0, "offset 9");
 
     let together = late(&publisher, 1, &[two, three]);
-    let revised = publisher.publish_revision(&together).await.unwrap();
+    let revised = publisher
+        .publish_revision(&together, &Terms::default())
+        .await
+        .unwrap();
     assert!(!revised.already_published);
     let version = publisher.snapshot().version();
     for (id, row) in [(2, two), (3, three)] {
         let alone = late(&publisher, id, &[row]);
-        let again = publisher.publish_revision(&alone).await.unwrap();
+        let again = publisher
+            .publish_revision(&alone, &Terms::default())
+            .await
+            .unwrap();
         assert!(again.already_published);
         assert_eq!(again.record, revised.record);
     }
@@ -153,11 +160,17 @@ async fn late_rows_are_recognized_however_a_retry_groups_them() {
 
     // The other way round: only the row that is really new is added.
     let more = late(&publisher, 4, &[two, three, four]);
-    let revised = publisher.publish_revision(&more).await.unwrap();
+    let revised = publisher
+        .publish_revision(&more, &Terms::default())
+        .await
+        .unwrap();
     assert!(!revised.already_published);
     assert_eq!(revised.record.affected, [interval(3, 3)]);
     assert_eq!(revised.record.rows, 1);
-    let again = publisher.publish_revision(&more).await.unwrap();
+    let again = publisher
+        .publish_revision(&more, &Terms::default())
+        .await
+        .unwrap();
     assert!(again.already_published);
 
     let expected = rows([(0, 0.0), (2, 2.0), (3, 3.0), (3, 4.0)]);
@@ -166,7 +179,10 @@ async fn late_rows_are_recognized_however_a_retry_groups_them() {
 
     // Two equal rows from two positions are two rows.
     let twin = late(&publisher, 5, &[(2, 2.0, "offset 10")]);
-    let revised = publisher.publish_revision(&twin).await.unwrap();
+    let revised = publisher
+        .publish_revision(&twin, &Terms::default())
+        .await
+        .unwrap();
     assert!(!revised.already_published);
     let found = read(&world.storage, &definition, "p", (0, 2), None).await;
     assert_eq!(found, rows([(0, 0.0), (2, 2.0), (2, 2.0)]));
@@ -178,7 +194,10 @@ async fn a_known_source_position_with_another_payload_is_a_conflict() {
     let definition = definition("A");
     let mut publisher = with_one_row(&world, &definition).await;
     let first = late(&publisher, 1, &[(2, 2.0, "offset 7"), (3, 3.0, "offset 8")]);
-    publisher.publish_revision(&first).await.unwrap();
+    publisher
+        .publish_revision(&first, &Terms::default())
+        .await
+        .unwrap();
     let version = publisher.snapshot().version();
 
     let value = late(&publisher, 2, &[(2, 2.5, "offset 7")]);
@@ -191,17 +210,21 @@ async fn a_known_source_position_with_another_payload_is_a_conflict() {
     };
     inputs.inputs.insert("source".into(), input);
     for other in [value, key, inputs] {
-        let result = publisher.publish_revision(&other).await;
+        let result = publisher.publish_revision(&other, &Terms::default()).await;
         assert!(
             matches!(result, Err(Error::ConflictingContent { .. })),
             "{result:?}"
         );
     }
     let mut unknown = late(&publisher, 5, &[(2, 2.0, "offset 7"), (3, 3.0, "offset 7")]);
-    let result = publisher.publish_revision(&unknown).await;
+    let result = publisher
+        .publish_revision(&unknown, &Terms::default())
+        .await;
     assert!(matches!(result, Err(Error::InvalidInput(_))));
     unknown.source_positions.pop();
-    let result = publisher.publish_revision(&unknown).await;
+    let result = publisher
+        .publish_revision(&unknown, &Terms::default())
+        .await;
     assert!(matches!(result, Err(Error::InvalidInput(_))));
     assert_eq!(publisher.snapshot().version(), version);
 }
@@ -217,7 +240,10 @@ async fn an_ordinary_retry_ignores_later_revisions_however_it_is_divided() {
     publish_one(&mut publisher, whole.clone()).await;
     for (id, row) in [(2, (3, -1.0, "a")), (3, (7, -2.0, "b"))] {
         let revision = late(&publisher, id, &[row]);
-        publisher.publish_revision(&revision).await.unwrap();
+        publisher
+            .publish_revision(&revision, &Terms::default())
+            .await
+            .unwrap();
     }
     let version = publisher.snapshot().version();
     let published = read(storage, &definition, "p", (0, 9), None).await;
@@ -468,7 +494,10 @@ async fn a_late_row_is_compared_with_its_publication_after_a_correction() {
     let definition = definition("A");
     let mut publisher = with_one_row(&world, &definition).await;
     let row = late(&publisher, 1, &[(3, 30.0, "late-3")]);
-    let first = publisher.publish_revision(&row).await.unwrap();
+    let first = publisher
+        .publish_revision(&row, &Terms::default())
+        .await
+        .unwrap();
 
     // A correction replaces the late row, once by another value, once by none.
     let mut based_on = first.record.version;
@@ -481,7 +510,10 @@ async fn a_late_row_is_compared_with_its_publication_after_a_correction() {
             based_on,
             submission,
         };
-        let corrected = publisher.replace_interval(&correction).await.unwrap();
+        let corrected = publisher
+            .replace_interval(&correction, &Terms::default())
+            .await
+            .unwrap();
         based_on = corrected.record.version;
 
         // Under its own identity or another one, alone or with a new row.
@@ -492,14 +524,17 @@ async fn a_late_row_is_compared_with_its_publication_after_a_correction() {
                 vec![(3, 31.0, "late-3"), (4, 40.0, "late-4")],
             ] {
                 let other = late(&publisher, revision, &values);
-                let refused = publisher.publish_revision(&other).await;
+                let refused = publisher.publish_revision(&other, &Terms::default()).await;
                 assert!(
                     matches!(refused, Err(Error::ConflictingContent { .. })),
                     "{values:?}: {refused:?}"
                 );
             }
             let same = late(&publisher, revision, &[(3, 30.0, "late-3")]);
-            let known = publisher.publish_revision(&same).await.unwrap();
+            let known = publisher
+                .publish_revision(&same, &Terms::default())
+                .await
+                .unwrap();
             assert!(known.already_published);
             assert_eq!(known.record, first.record);
         }

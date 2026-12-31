@@ -1246,9 +1246,13 @@ def test_a_row_that_is_larger_than_the_buffer_is_an_overflow(tmp_path, comes):
         dataset = live_dataset(tmp_path, worker, latency=3600, buffer_bytes=MIB)
         lease = await dataset.start_live()
         hub, records = hub_of(dataset), [row(10, 1), row(10, 2, "x" * 2 * MIB), row(10, 3)]
+
+        def has_all():
+            return sum(entry.rows.num_rows for entry in hub._lanes["default"].held) == 3
+
         if comes == "before the subscription":
             worker.wire.send(*records)
-            await until(lambda: sum(e.rows.num_rows for e in hub._lanes["default"].held) == 3)
+            await until(has_all)
         subscription = await dataset.subscribe(10)
         if comes == "after it":
             worker.wire.send(*records)
@@ -1261,6 +1265,7 @@ def test_a_row_that_is_larger_than_the_buffer_is_an_overflow(tmp_path, comes):
                     assert subscription.held_bytes <= MIB and kept_bytes(subscription) <= MIB
         assert seqs in ([], [1])
         await subscription.close()
+        await until(has_all)  # The subscriber was told before the last row came.
         [link] = await dataset._backend.open_live(dataset, "views")
         with pytest.raises(SubscriberOverflowError, match="raise buffer_bytes"):
             await views_of(link, MIB)

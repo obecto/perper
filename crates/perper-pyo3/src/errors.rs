@@ -27,6 +27,7 @@ pub(crate) enum Kind {
     VersionUnavailable,
     Uninitialized,
     Fenced,
+    FactChanged,
     ConflictingContent,
     DeadlinePassed,
     LeaseLost,
@@ -49,7 +50,7 @@ type Row = (
 );
 
 /// All types. A parent stands before its children.
-const TABLE: [Row; 17] = {
+const TABLE: [Row; 18] = {
     use Kind::*;
     use Standard::*;
     [
@@ -149,7 +150,16 @@ const TABLE: [Row; 17] = {
             "FencedError",
             Some(Storage),
             None,
-            "Another publisher has taken over the table.",
+            "Another writer has the role, or the whole table when `role` is `None`. `epoch` is \
+             the epoch that was offered, `holder` who has it now.",
+        ),
+        (
+            FactChanged,
+            "FactChangedError",
+            Some(Storage),
+            None,
+            "The fact `name` is `found`, not `expected`. `None` stands for an absent fact. What \
+             was computed from the earlier value has to be computed again.",
         ),
         (
             ConflictingContent,
@@ -176,6 +186,16 @@ const TABLE: [Row; 17] = {
     ]
 };
 
+/// The attributes of the errors of a kind. They are `None` in an error that was
+/// made without them.
+fn attributes(kind: Kind) -> &'static [&'static str] {
+    match kind {
+        Kind::Fenced => &["role", "epoch", "holder"],
+        Kind::FactChanged => &["name", "expected", "found"],
+        _ => &[],
+    }
+}
+
 fn types(py: Python<'_>) -> PyResult<&HashMap<Kind, Py<PyType>>> {
     TYPES.get_or_try_init(py, || {
         let mut types: HashMap<Kind, Py<PyType>> = HashMap::new();
@@ -194,6 +214,9 @@ fn types(py: Python<'_>) -> PyResult<&HashMap<Kind, Py<PyType>>> {
             let members = PyDict::new(py);
             members.set_item("__module__", "perper._core")?;
             members.set_item("__doc__", doc)?;
+            for name in attributes(kind) {
+                members.set_item(name, py.None())?;
+            }
             let created =
                 py.get_type::<PyType>()
                     .call1((name, PyTuple::new(py, bases)?, members))?;
@@ -218,16 +241,30 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 pub(crate) struct Failure {
     kind: Kind,
     message: String,
+    /// The values of the attributes of its kind, in their order.
+    values: Vec<Value>,
+}
+
+#[derive(Debug, IntoPyObject)]
+enum Value {
+    Number(u64),
+    Text(Option<String>),
 }
 
 impl From<Failure> for PyErr {
     fn from(failure: Failure) -> Self {
-        Python::attach(|py| match types(py) {
-            Ok(types) => match types.get(&failure.kind) {
-                Some(class) => Self::from_type(class.bind(py).clone(), failure.message),
-                None => PyRuntimeError::new_err(failure.message),
-            },
-            Err(failure) => failure,
+        Python::attach(|py| {
+            let make = || -> PyResult<Self> {
+                let Some(class) = types(py)?.get(&failure.kind) else {
+                    return Ok(PyRuntimeError::new_err(failure.message));
+                };
+                let made = class.bind(py).call1((failure.message,))?;
+                for (name, value) in attributes(failure.kind).iter().zip(failure.values) {
+                    made.setattr(*name, value)?;
+                }
+                Ok(Self::from_value(made))
+            };
+            make().unwrap_or_else(|failure| failure)
         })
     }
 }
@@ -237,6 +274,7 @@ pub(crate) fn error(kind: Kind, message: impl Display) -> Failure {
     Failure {
         kind,
         message: message.to_string(),
+        values: Vec::new(),
     }
 }
 
@@ -253,10 +291,34 @@ pub(crate) fn storage_error(failure: perper_delta::Error) -> Failure {
         Error::VersionUnavailable { .. } => Kind::VersionUnavailable,
         Error::Uninitialized(_) => Kind::Uninitialized,
         Error::Fenced { .. } => Kind::Fenced,
+        Error::FactChanged { .. } => Kind::FactChanged,
         Error::ConflictingContent { .. } => Kind::ConflictingContent,
         Error::DeadlinePassed => Kind::DeadlinePassed,
         Error::LeaseLost(_) => Kind::LeaseLost,
         _ => Kind::Storage,
     };
-    error(kind, failure)
+    let message = failure.to_string();
+    let values = match failure {
+        Error::Fenced {
+            role,
+            epoch,
+            holder,
+            ..
+        } => vec![Value::Text(role), Value::Number(epoch), Value::Text(holder)],
+        Error::FactChanged {
+            name,
+            expected,
+            found,
+        } => vec![
+            Value::Text(Some(name)),
+            Value::Text(expected),
+            Value::Text(found),
+        ],
+        _ => Vec::new(),
+    };
+    Failure {
+        kind,
+        message,
+        values,
+    }
 }

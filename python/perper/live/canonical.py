@@ -32,6 +32,7 @@ from perper.errors import (
     ConfigurationError,
     ConflictingContentError,
     DeadlinePassedError,
+    FactChangedError,
     PerperError,
     StorageError,
 )
@@ -53,6 +54,8 @@ if TYPE_CHECKING:
 
     from perper.dataset.base import VirtualDataset
 
+#: Who has it is the only one that appends.
+_ROLE = "canonical"
 _STATE = "canonical/state/"
 _SEGMENT = "canonical/segment/"
 _LATE = "canonical/late"
@@ -260,7 +263,10 @@ class CanonicalWriter:
         self._begin_with = begin_with
         self._writer: _core.WriterLease | None = None
         self._publisher: _core.Publisher | None = None
+        self._claims: list[_core.RoleClaim] = []
         self._schema: pa.Schema | None = None
+        #: The stored facts that the states below were made from.
+        self._facts: dict[str, str] = {}
         self._states: dict[str, _State] = {}
         self._holds: dict[str, Hold] = {}
         # What is stored of the definition of each channel.
@@ -311,6 +317,7 @@ class CanonicalWriter:
             publish=self._dataset.publish_config,
             retention=self._dataset.retention,
         )
+        self._claims = await self._publisher.claim({_ROLE: None})
         self._upkeep = Upkeep(self._publisher, self.counts)
         await self._load()
 
@@ -347,7 +354,7 @@ class CanonicalWriter:
                 # Whoever waits for this hold knows it by its object.
                 known = self._holds.get(name)
                 holds[name] = known if known == hold else hold
-        self._states, self._holds = states, holds
+        self._facts, self._states, self._holds = dict(facts), states, holds
         self._defined, self._used = defined, used
         self._is_uncertain = False
 
@@ -470,7 +477,15 @@ class CanonicalWriter:
         """Finds out what is stored after an unknown outcome. The request for that
         version may still take effect, so reading alone proves nothing. Once
         there is a later version, it cannot any more."""
-        await self._publisher.publish([], {_SETTLED: uuid.uuid4().hex})
+        while True:
+            facts = (await self._publisher.refresh()).facts
+            settled = {_SETTLED: uuid.uuid4().hex}
+            expected = {_SETTLED: facts.get(_SETTLED)}
+            try:
+                await self._publisher.publish([], settled, expected=expected, claims=self._claims)
+                break
+            except FactChangedError:  # By an earlier such request, which came late.
+                continue
         await self._load()
         NOTICES.tell(self._table)
 
@@ -480,13 +495,17 @@ class CanonicalWriter:
         facts: dict[str, str | None],
         limit: float | None = None,
     ) -> None:
-        """Publishes one version. After an error it may be there all the same, so
-        the state is taken from the dataset again."""
+        """Publishes one version, if the facts still have the values that the new ones
+        were made from. After an error it may be there all the same, so the state is
+        taken from the dataset again."""
         self._is_uncertain = True
         defined = self._define(facts)
         facts = {**facts, **{_DEFINED + n: json.dumps(found) for n, found in defined.items()}}
+        expected = {name: self._facts.get(name) for name in facts}
         try:
-            await self._publisher.publish(submissions, facts, commit_before=limit)
+            await self._publisher.publish(
+                submissions, facts, expected=expected, claims=self._claims, commit_before=limit
+            )
         except DeadlinePassedError:  # It was not sent.
             self._is_uncertain = False
             raise
@@ -496,6 +515,7 @@ class CanonicalWriter:
             except PerperError as error:
                 _log().warning("the stored state is read before the next step: %s", error)
             raise
+        self._facts.update(facts)
         self._defined.update(defined)
         for name, used in self._used.items():
             used |= _captures_in(facts, name)

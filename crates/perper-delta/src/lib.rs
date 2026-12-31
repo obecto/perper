@@ -7,6 +7,7 @@
 //! - [`config`] and [`storage`]: where tables, descriptors and artifacts live;
 //! - [`writer`]: progressive Parquet files, submitted by size, time or end;
 //! - [`publisher`]: the single, fenced owner of a table;
+//! - [`terms`]: the roles and facts that a transaction depends on;
 //! - [`revision`]: late rows and corrections of published intervals;
 //! - [`reader`] and [`table`]: independent reads of any published version;
 //! - [`catalog`]: finding datasets, and rebuilding the catalog from tables;
@@ -45,6 +46,7 @@ pub mod schema;
 pub mod service;
 pub mod storage;
 pub mod table;
+pub mod terms;
 pub mod writer;
 
 pub use error::{Error, Result};

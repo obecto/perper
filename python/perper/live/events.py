@@ -38,6 +38,8 @@ class Rows:
 GAPS = ("gap/", "gap2/")
 #: The same for those that were filled.
 FILLS = ("filled/", "filled2/")
+#: The same for records that had another content than the published ones.
+CONFLICTS = ("conflict/", "conflict2/")
 
 
 def fact_name(kind: str, *parts: Any) -> str:
@@ -269,6 +271,14 @@ def _occurrence_in(name: str) -> int:
 def fills_among(facts: Mapping[str, str | None]) -> dict[str, Gap]:
     """The gaps that were filled, by the names of the facts that say so."""
     return {n: Gap.from_fact(text) for n, text in facts.items() if text and n.startswith(FILLS)}
+
+
+def partitions_of(facts: Mapping[str, str | None], among: Iterable[str]) -> list[str]:
+    """Which of some partitions these facts are about."""
+    gaps = [*gaps_among(facts).values(), *fills_among(facts).values()]
+    found = {_escaped(gap.partition) for gap in gaps}
+    found |= {name.split("/")[1] for name in facts if name.startswith(CONFLICTS)}
+    return [partition for partition in among if _escaped(partition) in found]
 
 
 @dataclass(frozen=True)

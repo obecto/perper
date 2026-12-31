@@ -4,6 +4,7 @@ import asyncio
 import json
 import random
 import time
+import uuid
 from dataclasses import replace
 
 import pyarrow as pa
@@ -587,6 +588,12 @@ def test_a_limit_that_passes_while_files_are_written_changes_nothing(tmp_path, s
             assert writer.capture_of("air") == "new"
 
     with_captures(tmp_path, scenario)
+
+
+async def put(publisher, facts):
+    """Changes facts, whatever their values are."""
+    known = (await publisher.refresh()).facts
+    await publisher.publish([], facts, expected={name: known.get(name) for name in facts})
 
 
 class LatePublisher:
@@ -1195,7 +1202,7 @@ def test_a_state_of_an_earlier_release_takes_a_late_row_too(tmp_path, step):
                 "holds": [],
                 "versions": {"old": version},
             }
-            await writer._publisher.publish([], {"canonical/state/air": json.dumps(stored)})
+            await put(writer._publisher, {"canonical/state/air": json.dumps(stored)})
         old.send(spoken(15, "x"))
         await until(lambda: has_version(c.datasets["old"], version + 1))
         old.send(spoken(21, "b"), progress(25))
@@ -1670,7 +1677,7 @@ def test_a_channel_of_an_earlier_release_gets_its_definition(tmp_path):
     async def scenario(c):
         await publish_levels(c)
         async with c.writer(LEVELS) as writer:
-            await writer._publisher.publish([], {"canonical/channel/levels": None})
+            await put(writer._publisher, {"canonical/channel/levels": None})
         async with c.writer(LEVELS) as writer:
             await writer.advance()
         assert await levels(c) == [(50, "AIR"), (100, "AIR"), (120, "AIR")]
@@ -1847,5 +1854,28 @@ def test_a_late_row_between_the_choice_of_a_cut_and_its_publication_is_told(tmp_
         assert keys == [40, 50, 80, 90, *([150] if step == "fail_over" else []), 300]
         assert await covered(c.canonical(), "air") == [(40, 300)]
         assert await late_keys(c) == {"old": [(late, late)]}
+
+    with_captures(tmp_path, scenario)
+
+
+def test_who_has_lost_the_role_appends_nothing(tmp_path):
+    """Also not the change with which a writer finds out what is stored."""
+
+    async def scenario(c):
+        for name in ("old", "new"):
+            await c.receive(name, (100, "a"), (110, "b"), through=115)
+        async with c.writer() as writer:
+            await writer.advance()
+            taken = json.dumps({"epoch": 2, "holder": uuid.uuid4().hex})
+            await put(writer._publisher, {"role/canonical": taken})
+            before = (await writer._publisher.refresh()).version
+            for name in ("old", "new"):
+                await c.receive(name, (120, "c"), through=135)
+            for _ in range(2):
+                with pytest.raises(FencedError) as caught:
+                    await writer.advance()
+                assert (caught.value.role, caught.value.epoch) == ("canonical", 1)
+            assert (await writer._publisher.refresh()).version == before
+            assert [what for _, what, _ in await c.read()] == list("ab")
 
     with_captures(tmp_path, scenario)

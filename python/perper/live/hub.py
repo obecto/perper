@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import hashlib
 import itertools
 import json
@@ -93,6 +94,8 @@ _ALL_ROWS = 2**63 - 1
 #: The reason of rows that an earlier capture has left, for keys that are published. In
 #: a journal it goes on with a name for the journal that they were in.
 _EARLIER = "earlier"
+#: Later than every entry of a journal.
+_NEVER = 2**63 - 1
 #: The failures of the storage that another try would only repeat.
 _FINAL = (
     ConflictingContentError,
@@ -154,6 +157,13 @@ class LiveTerms:
     fills: tuple[events.Gap, ...] = ()
     #: What earlier releases have filled, which its facts do not say.
     earlier: tuple[events.Gap, ...] = ()
+    #: The partitions that others have taken over from hubs of this desk.
+    lost: Mapping[str, FencedError] = field(default_factory=dict)
+
+
+def live_role(partition: str) -> str:
+    """The role of whoever publishes what comes live for a partition."""
+    return f"live/{partition}"
 
 
 class LiveDesk(Protocol):
@@ -319,6 +329,9 @@ class _Shard:
     given: int | None = None
     #: The same with all that waits in the inbox.
     heard: _Heard | None = None
+    #: The partitions that others had for a while. The marks from before say nothing of
+    #: them, until a gap is declared from the last published key on.
+    unsure: set[str] = field(default_factory=set)
 
     @property
     def through_key(self) -> int | None:
@@ -446,10 +459,15 @@ class _Lane:
     left: int = -1
     settling: asyncio.Task[None] | None = None
     watermark: int | None = None
+    #: Says who has taken the partition over. Then nothing more is done for it here.
+    lost: FencedError | None = None
+    #: The first entry of the journal that counts, because somebody else had the
+    #: partition before it, or ``_NEVER`` as long as somebody else has it.
+    begun: int = 0
 
     @property
     def is_ready(self) -> bool:
-        return self.published is not None and self.base is None
+        return self.published is not None and self.base is None and self.lost is None
 
     @property
     def known_through(self) -> int:
@@ -475,6 +493,8 @@ class _Lane:
     @property
     def waits(self) -> bool:
         """Whether something complete is not published."""
+        if self.lost is not None:
+            return False
         return bool(self.held) or _least(self.watermark) > _least(self.published)
 
     def has_ended(self) -> bool:
@@ -811,6 +831,9 @@ class LiveHub:
         # The keys that have to be read again, and whether the note has them too.
         self._owed: list[_Entry] = []
         self._is_owed_noted = True
+        # The same for the partitions that others have taken over, and their room there.
+        self._are_stops_noted = True
+        self._stops_room = 0
         # What the desk remembers of all this for the next capture.
         self._told_rest = LiveRest()
         self._telling = asyncio.Lock()
@@ -899,6 +922,7 @@ class LiveHub:
         self.lease(lease)
         await self._ready.wait()
         self._raise_failure()
+        self._raise_lost(partitions)
         self.counts["attached"] += 1
         lanes, size, has_more = {}, 0, False
         for lane in self._lanes.values():
@@ -982,10 +1006,12 @@ class LiveHub:
     ) -> Any:
         """The events of some partitions after a cursor, or :class:`Lagged`."""
         self.lease(lease)
+        self._raise_lost(partitions)
         self._follow(lease, cursor, partitions)
         timeout = min(timeout, self._config.lease_timeout / 3)
         found = await self._log.read(cursor, timeout, room, partitions)
         self._raise_failure()
+        self._raise_lost(partitions)
         self.lease(lease)
         if isinstance(found, Lagged):
             self.counts["subscriber_overflows"] += 1
@@ -1039,6 +1065,13 @@ class LiveHub:
             raise self._failure
         if self._stop.is_set():
             raise self._lost()  # It only publishes its rest.
+
+    def _raise_lost(self, partitions: Collection[str] | None) -> None:
+        """Whoever follows a partition that somebody else captures now would otherwise
+        miss it without notice."""
+        for lane in self._lanes.values():
+            if lane.lost is not None and (partitions is None or lane.partition in partitions):
+                raise copy.copy(lane.lost)
 
     def _lost(self) -> LinkLost:
         return LinkLost(f"the live capture of the dataset '{self._dataset.id}' has ended")
@@ -1146,6 +1179,8 @@ class LiveHub:
                     entries += [_through(entry, lane.base) for entry in [*lane.held, *arriving]]
         spans = []
         for partition, lane in self._lanes.items():
+            if lane.lost is not None:
+                continue
             own = [entry for entry in entries if entry.partition == partition]
             spans += [(partition, *span) for span in _few_spans(own, lane.known_through)]
         return LiveRest(tuple(spans), facts)
@@ -1234,6 +1269,10 @@ class LiveHub:
                 if lane.covered is not None:
                     lane.holes = _holes(snapshot, lane.partition, lane.covered)
         self._recover(recovered, terms.rest)
+        for partition, error in terms.lost.items():
+            if partition in self._lanes and not await self._stop_lane(copy.copy(error)):
+                raise error
+        await self._note_stops()
         # Before this the desk keeps what it has.
         self._attempts = {name: attempt for name, (attempt, _) in terms.attempts.items()}
         self._writer_id = terms.writer
@@ -1255,16 +1294,27 @@ class LiveHub:
         there. The journal stays as it is until then, so whatever stops this, the next
         capture does it."""
         for lane in self._lanes.values():
-            firsts = [shard.done.first for shard in lane.shards if shard.done.first is not None]
-            late = [entry for entry in self._late if entry.partition == lane.partition]
-            for hole in lane.holes if firsts else ():
-                rows = _within(lane.earlier, hole)
-                # Rows from before the capture belong to no keys that it has seen.
-                known = [*rows, *_within(late, (max(hole[0], min(firsts)), hole[1]))]
-                if known:
-                    first = max(hole[0], min(*firsts, *(_span(entry)[0] for entry in known)))
-                    await self._publish_hole(lane, rows, first, hole[1])
+            for hole in lane.holes:
+                while lane.lost is None:
+                    try:
+                        await self._fill_hole(lane, hole)
+                        break
+                    except FencedError as error:
+                        if not await self._stop_lane(error):
+                            raise
             lane.earlier, lane.earlier_gaps = [], []
+
+    async def _fill_hole(self, lane: _Lane, hole: tuple[int, int]) -> None:
+        firsts = [shard.done.first for shard in lane.shards if shard.done.first is not None]
+        if not firsts:
+            return
+        rows = _within(lane.earlier, hole)
+        late = [entry for entry in self._late if entry.partition == lane.partition]
+        # Rows from before the capture belong to no keys that it has seen.
+        known = [*rows, *_within(late, (max(hole[0], min(firsts)), hole[1]))]
+        if known:
+            first = max(hole[0], min(*firsts, *(_span(entry)[0] for entry in known)))
+            await self._publish_hole(lane, rows, first, hole[1])
 
     async def _publish_hole(
         self, lane: _Lane, rows: list[_Entry], first: int, last: int
@@ -1299,13 +1349,14 @@ class LiveHub:
 
     async def _open_journal(self, directory: str) -> tuple[Journal, Recovered]:
         limit = self._config.unpublished_bytes
-        room = self._note_room()
+        self._stops_room = self._room_for_stops()
+        room = self._note_room() + self._stops_room
         if 4 * room > limit:
             raise ConfigurationError(
                 f"unpublished_bytes is {limit}, but the {len(self._shards)} live shards of the "
                 f"dataset '{self._dataset.id}' need at least {4 * room} to note what is missing"
             )
-        room = max(room, min(limit // _NOTE_SHARE, _NOTE_BYTES))
+        room = max(room, min(limit // _NOTE_SHARE, _NOTE_BYTES) + self._stops_room)
         give_up_at = time.monotonic() + self._config.lease_timeout
         while True:
             try:
@@ -1384,12 +1435,15 @@ class LiveHub:
         if len(found) > 1 and not merged.exists():
             begun = path.with_suffix(".merging")
             shutil.rmtree(begun, ignore_errors=True)
-            state, entries, owed = self._joined_captures([content for _, content in found])
+            contents = [content for _, content in found]
+            state, entries, owed = self._joined_captures(contents)
+            stops = [stop for content in contents for stop in _stops_in(content.note)]
+            stops = {stop._replace(begun=0) for stop in stops if stop.is_unsure}
             # What is open keeps all of it for a while, so there has to be room beside it.
             journal, _ = Journal.open(begun, limit // 2, room)
             try:
                 journal.append([(entry.number, entry.encode()) for entry in entries], state)
-                journal.note(_to_note(_joined(owed)))
+                journal.note(_to_note(_joined(owed), sorted(stops)))
             except JournalFull as error:
                 raise ConfigurationError(
                     f"the journals {[str(each) for each, _ in found]} of the dataset "
@@ -1415,13 +1469,10 @@ class LiveHub:
         read again."""
         parts = []
         for content in found:
-            state = content.state or {"shards": {}, "lanes": {}, "facts": {}, "applied": 0}
-            noted = _from_note(content.note)
-            entries = [_Entry.decode(number, record) for number, record in content.records]
-            entries += [e for e in noted if e.kind != "owed" and e.number >= state["applied"]]
+            state, entries = self._what_counts(content)
             before = {name: _Marks(**marks) for name, marks in state["shards"].items()}
-            entries.sort(key=lambda entry: entry.number)
-            parts.append((state, before, entries, [e for e in noted if e.kind == "owed"]))
+            owed = [entry for entry in _from_note(content.note) if entry.kind == "owed"]
+            parts.append((state, before, entries, owed))
 
         firsts: dict[str, int] = {}
         for _, before, entries, _ in parts:
@@ -1487,6 +1538,12 @@ class LiveHub:
         partitions = self._shards[name].spec.partitions if keys[0] <= keys[1] else ()
         return [replace(gap, partition=partition) for partition in partitions]
 
+    def _room_for_stops(self) -> int:
+        """The length that a note needs if others take over every partition."""
+        shards = self._shards.items()
+        pairs = [(name, p) for name, shard in shards for p in shard.spec.partitions]
+        return len(json.dumps([_Stop(_NEVER, *pair, False) for pair in pairs]))
+
     def _note_room(self) -> int:
         """The length of a note with the longest gap of every shard."""
         low = -(2**63)
@@ -1510,8 +1567,47 @@ class LiveHub:
             )
         )
 
+    def _what_counts(self, content: Recovered) -> tuple[dict[str, Any], list[_Entry]]:
+        """The state in a journal and the entries after it, without what is not published
+        of a partition that somebody else had meanwhile. For its shards there is only how
+        far they were, and with a history not even that: it is read again."""
+        state = content.state or {"shards": {}, "lanes": {}, "facts": {}, "applied": 0}
+        entries = [_Entry.decode(number, record) for number, record in content.records]
+        noted = [entry for entry in _from_note(content.note) if entry.kind != "owed"]
+        entries += [entry for entry in noted if entry.number >= state["applied"]]
+        entries.sort(key=lambda entry: entry.number)
+        begun = {stop.partition: stop.begun for stop in _stops_in(content.note)}
+        lost = [partition for partition, number in begun.items() if 0 < number >= state["applied"]]
+        if not lost:
+            return state, entries
+
+        def is_old(entry: _Entry) -> bool:
+            # With a history there is only one partition, also where an entry names none.
+            partition = DEFAULT_PARTITION if self._replayable else entry.partition
+            return entry.number < begun.get(partition, 0)
+
+        def without_rows(entry: _Entry) -> _Entry:
+            marks = _Marks() if self._replayable else entry.marks
+            return _Entry("close", entry.shard, marks, number=entry.number)
+
+        facts = {
+            name: text
+            for name, text in state["facts"].items()
+            if not events.partitions_of({name: text}, lost)
+        }
+        lanes = {name: key for name, key in state["lanes"].items() if name not in lost}
+        found = {**state, "facts": facts, "lanes": lanes}
+        if self._replayable:
+            found["shards"] = {}
+        return found, [without_rows(entry) if is_old(entry) else entry for entry in entries]
+
     def _recover(self, recovered: Recovered, rest: LiveRest) -> None:
         """Continues with what earlier captures have left, in the journal or not."""
+        for stop in _stops_in(recovered.note):
+            if stop.shard in self._shards and stop.partition in self._lanes:
+                self._lanes[stop.partition].begun = stop.begun
+                if stop.is_unsure:
+                    self._shards[stop.shard].unsure.add(stop.partition)
         noted = _from_note(recovered.note)
         self._owed = [entry for entry in noted if entry.kind == "owed"]
         self._noted = [entry for entry in noted if entry.kind != "owed"]
@@ -1520,7 +1616,7 @@ class LiveHub:
             owed = _Entry("owed", shard.name, _Marks(), partition=partition, keys=tuple(keys))
             self._owed.append(owed)
             self._is_owed_noted = False
-        state = recovered.state or {"shards": {}, "lanes": {}, "facts": {}, "applied": 0}
+        state, entries = self._what_counts(recovered)
         for name, marks in state["shards"].items():
             if name in self._shards:
                 self._shards[name].done = _Marks(**marks)
@@ -1537,9 +1633,7 @@ class LiveHub:
         for gap in events.gaps_among(facts).values():
             self._losses.declare(gap)
         self._next_number = self._applied = state["applied"]
-        entries = [_Entry.decode(number, content) for number, content in recovered.records]
-        entries += [entry for entry in self._noted if entry.number >= self._applied]
-        for entry in sorted(entries, key=lambda entry: entry.number):
+        for entry in entries:
             self._next_number = entry.number + 1
             if entry.shard not in self._shards or (
                 entry.partition and entry.partition not in self._lanes
@@ -1551,6 +1645,10 @@ class LiveHub:
                 )
             self.counts["recovered_entries"] += 1
             self._apply(entry, is_replayed=True)
+        self._applied = self._next_number
+        for lane in self._lanes.values():
+            if lane.begun == _NEVER:
+                lane.begun, self._are_stops_noted = self._next_number, False
         # An equal late row must not stand for one of these. Without an identity the late
         # ones are first: the table can have them from before a crash, and only after they
         # were added once more, which changes nothing then, is it sure that it does.
@@ -1571,6 +1669,12 @@ class LiveHub:
             shard.given = max(known)
             tolerance = round(self._config.clock_tolerance * 1e9)
             shard.clock = ShardClock(tolerance, maximum=shard.marks.clock)
+            if shard.marks.first is None:
+                shard.unsure.clear()  # It begins like a new one.
+        for lane in self._lanes.values():
+            if lane.published is None and any(lane.partition in s.unsure for s in lane.shards):
+                # Nobody has published any of its keys, and what came was dropped.
+                lane.published = lane.pushed = max(_least(shard.given) for shard in lane.shards)
 
     def _to_compare(self, lane: _Lane) -> list[_Entry]:
         """The recovered rows whose keys are published, as late ones that are compared with
@@ -1735,6 +1839,14 @@ class LiveHub:
             if shard in self._unsafe:
                 self._unsafe.pop(shard).set()
 
+    def _still_captured(self, entry: _Entry) -> _Entry:
+        """An entry as it is, or only how far its shard is if somebody else captures
+        the partition now."""
+        lane = self._lanes.get(entry.partition)
+        if lane is None or lane.lost is None:
+            return entry
+        return _Entry("close", entry.shard, entry.marks, number=entry.number)
+
     def _plan(self, shard: _Shard, kind: str, what: Any) -> list[_Entry]:
         """What a step means for the keys that are complete."""
         entries: list[_Entry] = []
@@ -1782,6 +1894,8 @@ class LiveHub:
                 if highest > _least(shard.marks.closed):
                     # A break may have cost others with the last key.
                     entries += self._resume(shard, highest)
+                elif shard.unsure:
+                    entries += self._resume(shard, shard.marks.closed + 1)
                 self._close(shard, highest)
             shard.marks = replace(shard.marks, ended=True)
             add("close")
@@ -1822,7 +1936,7 @@ class LiveHub:
                 through = closed if uses_clock else highest - 1
                 if through is not None and through > events.BEFORE_ALL:
                     self._close(shard, through)
-            position = (f"{shard.name}@{_place(self._attempts[shard.name], shard)}", shard.sequence)
+            position = (f"{shard.name}@{self._place(shard)}", shard.sequence)
             shard.sequence += rows.num_rows
             entries.append(
                 _Entry(
@@ -1863,6 +1977,15 @@ class LiveHub:
             return []
         entries = []
         for partition in shard.spec.partitions:
+            if self._lanes[partition].lost is not None:
+                continue
+            if partition in shard.unsure:
+                first_key = self._lanes[partition].published + 1
+                keys = first_key, max(first_key, key - 1)
+                entries.append(
+                    _Entry("gap", shard.name, marks, partition, keys=keys, reason="restart")
+                )
+                continue
             covered = self._lanes[partition].covered
             complete = max(_least(marks.closed), _least(covered))
             if marks.highest is not None and marks.highest > complete:
@@ -1890,7 +2013,7 @@ class LiveHub:
 
     async def _accept(self, entries: list[_Entry]) -> bool:
         """Applies entries that are safe. False if there is no room for them."""
-        entries = [part for entry in entries for part in self._counted(entry)]
+        entries = [part for e in entries for part in self._counted(self._still_captured(e))]
         for number, entry in enumerate(entries, self._next_number):
             entry.number = number
         if not await self._keep(entries):
@@ -1898,6 +2021,7 @@ class LiveHub:
         self._next_number += len(entries)
         for entry in entries:
             self._apply(entry)
+        await self._note_stops()
         return True
 
     async def _accept_later(self, entry: _Entry) -> bool:
@@ -1954,6 +2078,7 @@ class LiveHub:
 
     async def _overflow(self, entry: _Entry) -> None:
         """Goes on without records that do not fit."""
+        entry = self._still_captured(entry)
         entry.number = self._next_number
         self._next_number += 1
         if entry.kind == "gap":
@@ -2021,13 +2146,19 @@ class LiveHub:
         has none either, nobody hears of the gap and nothing else is taken until the
         table has those before it, so a crash loses nothing that somebody was told."""
         for tries in itertools.count():
+            if self._lanes[gap.partition].lost is not None:
+                self._apply(gap)
+                return
             parts = self._counted(gap)
             async with self._writing:
-                if await self._write_note([*self._noted, *parts], self._owed):
+                is_noted = await self._write_note([*self._noted, *parts], self._owed)
+                if is_noted:
                     self._noted = [*self._noted, *parts]
                     for part in parts:
                         self._apply(part)
-                    return
+            if is_noted:
+                await self._note_stops()
+                return
             if tries and self._stop.is_set():
                 break
             if tries:
@@ -2046,16 +2177,39 @@ class LiveHub:
     async def _write_note(self, gaps: list[_Entry], owed: list[_Entry]) -> bool:
         """Writes the note of the journal, in fewer words if there is not enough
         room. It has every gap as it is. False if there is no room for that, and then
-        the one before stays. Keys to read again can be more than necessary."""
+        the one before stays. Keys to read again can be more than necessary. For the
+        partitions that others take over there is always room."""
+        stops = self._stops()
+        most = self._journal.note_bytes - self._stops_room + len(json.dumps(stops))
         for shorten in (
-            lambda: _to_note([*gaps, *owed]),
-            lambda: _to_short_note(gaps, _joined(owed)),
-            lambda: _to_short_note(_near_joined(gaps), _joined(owed)),
+            lambda: _to_note([*gaps, *owed], stops),
+            lambda: _to_short_note(gaps, _joined(owed), stops),
+            lambda: _to_short_note(_near_joined(gaps), _joined(owed), stops),
         ):
-            if len(note := shorten()) <= self._journal.note_bytes:
+            if len(note := shorten()) <= most:
                 await asyncio.to_thread(self._journal.note, note)
                 return True
         return False
+
+    def _stops(self) -> list[_Stop]:
+        """What the journal has to know of the partitions that somebody else had."""
+        return [
+            _Stop(lane.begun, shard.name, lane.partition, lane.partition in shard.unsure)
+            for lane in self._lanes.values()
+            for shard in lane.shards
+            if lane.begun or lane.partition in shard.unsure
+        ]
+
+    async def _note_stops(self) -> None:
+        if self._journal is None or self._are_stops_noted:
+            return
+        async with self._writing:
+            self._are_stops_noted = await self._write_note(self._noted, self._owed)
+        if not self._are_stops_noted:
+            raise StorageError(
+                f"the journal of the dataset '{self._dataset.id}' has no room to note which "
+                "partitions another process has taken over: raise unpublished_bytes"
+            )
 
     async def _change_owed(
         self, add: Collection[_Entry] = (), drop: Collection[_Entry] = ()
@@ -2083,6 +2237,7 @@ class LiveHub:
 
     def _apply(self, entry: _Entry, is_replayed: bool = False) -> None:
         """Shows what is safe now, or was safe when an earlier capture ended."""
+        entry = self._still_captured(entry)
         shard = self._shards[entry.shard]
         shard.done = entry.marks
         self._applied = max(self._applied, entry.number + 1)
@@ -2111,6 +2266,9 @@ class LiveHub:
         elif entry.kind == "note":
             self._facts[entry.note] = (entry.number, entry.reason)
         elif entry.kind == "gap":
+            if entry.reason == "restart" and entry.partition in shard.unsure:
+                shard.unsure.remove(entry.partition)
+                self._are_stops_noted = False
             self._declare(entry, is_replayed)
         elif entry.kind == "rebase":
             for partition in shard.spec.partitions:
@@ -2185,7 +2343,9 @@ class LiveHub:
     def _advance(self, lane: _Lane) -> None:
         """Moves a partition as far as all of its shards are complete."""
         through = lane.complete_through()
-        if through is None or through <= _least(lane.watermark):
+        if any(lane.partition in shard.unsure for shard in lane.shards):
+            return
+        if lane.lost is not None or through is None or through <= _least(lane.watermark):
             return
         if lane.published is None and not self._replayable:
             self._start_lane(lane)
@@ -2431,6 +2591,11 @@ class LiveHub:
                 await self._publish_late()
                 await self._publish_facts(is_urgent)
             except StorageError as error:
+                if isinstance(error, FencedError) and await self._stop_lane(error):
+                    # The cycle goes on, so whoever waits for it finds the others published.
+                    self._restart_writer()
+                    self._hurry()
+                    continue
                 if isinstance(error, _FINAL):
                     raise
                 self.counts["publication_failures"] += 1
@@ -2456,6 +2621,50 @@ class LiveHub:
                     lane.is_ready and lane.waits for lane in self._lanes.values()
                 ):
                     self._hurry()
+
+    async def _stop_lane(self, error: FencedError) -> bool:
+        """Ends the capture of the partition whose role somebody else has now. What is
+        not published of it can never be, so it is dropped. False if nothing goes on
+        here: it was not a role, or the last one."""
+        going = {live_role(p): lane for p, lane in self._lanes.items() if lane.lost is None}
+        lane = going.pop(error.role, None)
+        if lane is None:
+            return False
+        lane.lost = error
+        self._log.wake()
+
+        def is_own(entry: _Entry) -> bool:
+            return entry.partition == lane.partition
+
+        if not self._replayable:
+            for shard in lane.shards:
+                shard.unsure.add(lane.partition)
+        async with self._writing:
+            lane.begun, self._are_stops_noted = _NEVER, False
+        # Before anything is dropped. Until then the next capture finds it in the journal.
+        await self._note_stops()
+        dropped = [*lane.held, *lane.earlier, *lane.unsure, *filter(is_own, self._late)]
+        lane.held, lane.earlier, lane.unsure = deque(), [], []
+        self._late = [entry for entry in self._late if not is_own(entry)]
+        self._placed.pop(lane.partition, None)
+        texts = {name: text for name, (_, text) in self._facts.items()}
+        for name, text in texts.items():
+            if events.partitions_of({name: text}, [lane.partition]):
+                del self._facts[name]
+        self._left_facts &= self._facts.keys()
+        spans = [_span(entry) for entry in dropped]
+        _log().warning(
+            "another process captures the partition %r of %r now, so %s: %s",
+            lane.partition,
+            self._dataset.id,
+            f"{sum(entry.rows.num_rows for entry in dropped)} records with the keys "
+            f"{[min(low for low, _ in spans), max(high for _, high in spans)]} are dropped"
+            if spans
+            else "it ends here with nothing to drop",
+            error,
+        )
+        await self._release_journal()
+        return bool(going)
 
     def _is_empty(self) -> bool:
         waits = self._late or self._again or self._due_owed() or self._due_facts()
@@ -2545,7 +2754,7 @@ class LiveHub:
         lane.pushed, lane.is_assigned = through, True
         rows = _in_order(lane, after, through, self._shards)
         places = {
-            shard.name: f"{_place(self._attempts[shard.name], shard)}.{shard.sequence}"
+            shard.name: f"{self._place(shard)}.{shard.sequence}"
             for shard in lane.shards
         }
         position = json.dumps(places, sort_keys=True)
@@ -2555,6 +2764,11 @@ class LiveHub:
         if rows is not None:
             await writer.push(lane.partition, rows)
         await writer.prove(lane.partition, through, source_position=position)
+
+    def _place(self, shard: _Shard) -> str:
+        """The name of a connection, which no other process has given to one of its own."""
+        attempt = self._attempts[shard.name]
+        return f"{self._writer_id}.{attempt.generation}.{attempt.attempt}.{shard.epoch}"
 
     def _attempt_base(self) -> int:
         """Numbers for the files of this hub that no other one uses."""
@@ -2786,7 +3000,7 @@ class LiveHub:
                 await cycled.wait()
 
     async def _read_owed(self, owed: _Entry) -> None:
-        source = f"{owed.shard}@{_place(self._attempts[owed.shard], self._shards[owed.shard])}"
+        source = f"{owed.shard}@{self._place(self._shards[owed.shard])}"
         # Who reads some of these keys already may be past the rows. Whoever begins
         # later gets them.
         while await self._desk.being_read(*owed.keys):
@@ -2943,18 +3157,32 @@ def _has_rest(content: Recovered) -> bool:
     return bool(content.records or facts or _from_note(content.note))
 
 
-def _to_note(gaps: list[_Entry]) -> bytes:
-    return json.dumps([[entry.number, entry.meta()] for entry in gaps]).encode()
+class _Stop(NamedTuple):
+    """What the note says of a partition that somebody else had."""
+
+    #: See :attr:`_Lane.begun` and :attr:`_Shard.unsure`.
+    begun: int
+    shard: str
+    partition: str
+    is_unsure: bool
 
 
-def _to_short_note(gaps: list[_Entry], owed: list[_Entry]) -> bytes:
+def _to_note(gaps: list[_Entry], stops: Iterable[_Stop] = ()) -> bytes:
+    return json.dumps([*([entry.number, entry.meta()] for entry in gaps), *stops]).encode()
+
+
+def _stops_in(note: bytes) -> list[_Stop]:
+    return [_Stop(*found) for found in json.loads(note or b"[]") if len(found) == 4]
+
+
+def _to_short_note(gaps: list[_Entry], owed: list[_Entry], stops: Iterable[_Stop]) -> bytes:
     """The same in fewer words. The gaps of a shard in a partition have the marks and
     the number of the last one, which stand for those before. Of each gap there is
     the distance from the one before it and how far it goes."""
     groups: defaultdict[tuple[str, str], list[_Entry]] = defaultdict(list)
     for gap in gaps:
         groups[gap.shard, gap.partition].append(gap)
-    found = json.loads(_to_note(owed))
+    found = json.loads(_to_note(owed, stops))
     for (shard, partition), group in groups.items():
         last = max(group, key=lambda gap: gap.number)
         losses: defaultdict[tuple[str, str], list[int]] = defaultdict(list)
@@ -2974,6 +3202,7 @@ def _from_note(note: bytes) -> list[_Entry]:
     for number, *found in json.loads(note or b"[]"):
         if len(found) == 1:
             entries.append(_Entry.from_meta(number, *found))
+        if len(found) != 4:
             continue
         shard, partition, marks, losses = found
         for reason, name, *numbers in losses:
@@ -3060,10 +3289,6 @@ def _first(known: int | None, key: int) -> int:
 
 def _conflict_fact(entry: _Entry, name: Any) -> str:
     return events.fact_name("conflict", entry.partition, *name)
-
-
-def _place(attempt: _core.AttemptId, shard: _Shard) -> str:
-    return f"{attempt.generation}.{attempt.attempt}.{shard.epoch}"
 
 
 def _keys(batch: pa.RecordBatch) -> Any:

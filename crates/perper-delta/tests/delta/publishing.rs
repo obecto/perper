@@ -14,6 +14,7 @@ use perper_delta::revision::Revision;
 use perper_delta::service::InputRef;
 use perper_delta::storage::Storage;
 use perper_delta::table::Requirement;
+use perper_delta::terms::Terms;
 use perper_delta::writer::{Proof, WriterOptions};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
@@ -213,7 +214,7 @@ async fn a_stale_generation_cannot_slip_into_the_next_version() {
     let (result, mut new) = during(old.publish(vec![submission]), successor).await;
     let error = result.unwrap_err();
     assert!(
-        matches!(&error, Error::Fenced { generation: 1, current: 2, owner } if owner == "successor"),
+        matches!(&error, Error::Fenced { role: None, epoch: 1, current: 2, holder: Some(holder) } if holder == "successor"),
         "{error}"
     );
     assert!(matches!(old.refresh().await, Err(Error::Fenced { .. })));
@@ -748,7 +749,10 @@ async fn late_rows_are_a_revision_with_exact_bounds() {
     };
     let version = before + 1;
     world.fault(&entry(version), Fault::LoseAnswer);
-    let revised = publisher.publish_revision(&revision).await.unwrap();
+    let revised = publisher
+        .publish_revision(&revision, &Terms::default())
+        .await
+        .unwrap();
     assert_eq!(
         (revised.record.version, revised.already_published),
         (version, false)
@@ -759,7 +763,7 @@ async fn late_rows_are_a_revision_with_exact_bounds() {
     );
     assert!(
         publisher
-            .publish_revision(&revision)
+            .publish_revision(&revision, &Terms::default())
             .await
             .unwrap()
             .already_published
@@ -767,7 +771,7 @@ async fn late_rows_are_a_revision_with_exact_bounds() {
     let mut other = revision.clone();
     other.rows = rows([(100, 7.5)]);
     other.source_positions.truncate(1);
-    let conflict = publisher.publish_revision(&other).await;
+    let conflict = publisher.publish_revision(&other, &Terms::default()).await;
     assert!(matches!(conflict, Err(Error::ConflictingContent { .. })));
 
     // A reader that missed every notice finds it by comparing versions.
@@ -803,7 +807,7 @@ async fn late_rows_are_a_revision_with_exact_bounds() {
     open.source_positions = vec!["e".into()];
     open.id = PartId(Digest::from_bytes([2; 32]));
     assert!(matches!(
-        publisher.publish_revision(&open).await,
+        publisher.publish_revision(&open, &Terms::default()).await,
         Err(Error::InvalidInput(_))
     ));
 }

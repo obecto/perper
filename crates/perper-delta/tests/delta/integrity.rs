@@ -11,6 +11,7 @@ use perper_delta::reader::{History, ScanRequest};
 use perper_delta::revision::Correction;
 use perper_delta::storage::Storage;
 use perper_delta::table::Requirement;
+use perper_delta::terms::Terms;
 
 use crate::common::*;
 
@@ -232,7 +233,10 @@ async fn a_reader_downloads_a_file_without_a_digest_once() {
         based_on: snapshot.version(),
         submission: submit(&storage, &definition, id, "p", (5, 5), &rows([(5, 9.0)])).await,
     };
-    publisher.replace_interval(&correction).await.unwrap();
+    publisher
+        .replace_interval(&correction, &Terms::default())
+        .await
+        .unwrap();
     // To rewrite the file, and to prove what stays before and after the key.
     assert_eq!(downloads(), 3);
 }

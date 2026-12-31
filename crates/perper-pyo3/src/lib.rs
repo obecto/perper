@@ -40,8 +40,8 @@ mod _core {
     use crate::delta::{
         ArtifactRef, Artifacts, BatchWriter, Catalog, CatalogRecovery, DatasetDescriptor,
         EditionRecord, History, Maintenance, MaintenanceReport, Measures, PartOutcome, PartRecord,
-        PublishReport, Publisher, PublisherStats, ReaderPosition, RevisionRecord, Scan, ScanBatch,
-        Snapshot, Storage, StorageConfig, Submission, WriterLease, WriterStats,
+        PublishReport, Publisher, PublisherStats, ReaderPosition, RevisionRecord, RoleClaim, Scan,
+        ScanBatch, Snapshot, Storage, StorageConfig, Submission, WriterLease, WriterStats,
         forget_loaded_versions,
     };
     #[pymodule_export]

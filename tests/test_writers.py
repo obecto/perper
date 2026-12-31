@@ -1,6 +1,7 @@
 """The writers of unpublished files: whose they are, and how a writer ends."""
 
 import asyncio
+import pickle
 
 import pyarrow as pa
 import pytest
@@ -11,7 +12,14 @@ from test_canonical import Captures
 
 from perper import LocalBackend, StorageConfig, VirtualDataset, _core
 from perper.dataset import MaintenanceConfig
-from perper.errors import IdentityMismatchError, LeaseLostError, RetrievalError, StorageError
+from perper.errors import (
+    FactChangedError,
+    FencedError,
+    IdentityMismatchError,
+    LeaseLostError,
+    RetrievalError,
+    StorageError,
+)
 
 #: The shortest that a storage accepts, in seconds.
 TTL = 4.0
@@ -362,3 +370,48 @@ def test_a_canonical_writer_whose_opening_is_cancelled_has_ended(tmp_path):
         assert [what for _, what, _ in await captures.read()] == ["a"]
 
     with_captures(tmp_path, scenario)
+
+
+def carried(error, *names):
+    """The attributes of an error, also after it went to another process."""
+    there = pickle.loads(pickle.dumps(error))
+    assert str(there) == str(error)
+    values = [getattr(error, name) for name in names]
+    assert [getattr(there, name) for name in names] == values
+    return values
+
+
+def test_a_writer_claims_roles_and_says_what_a_transaction_depends_on(tmp_path):
+    async def main():
+        dataset = VirtualDataset.create("m", Declared, {"device": "A"}, storage=short(tmp_path))
+        first = await take_over(dataset, Declared.schema)
+        claims = await first.claim({"live/a": None, "live/b": 0})
+        assert [(c.role, c.epoch, c.holder) for c in claims] == [
+            ("live/a", 1, first.writer),
+            ("live/b", 1, first.writer),
+        ]
+        assert await first.claim({"live/a": 7, "live/b": None}) == claims  # It has them already.
+        await first.publish([], {"x": "1"}, claims=claims)
+
+        with pytest.raises(FactChangedError) as caught:
+            await first.publish([], {"x": "2"})
+        assert carried(caught.value, "name", "expected", "found") == ["x", None, "1"]
+        with pytest.raises(FactChangedError) as caught:
+            await first.publish([], {"y": "1"}, expected={"x": "0"})
+        assert carried(caught.value, "name", "expected", "found") == ["x", "0", "1"]
+        await first.publish([], {"x": "2"}, expected={"x": "1"}, claims=claims)
+
+        second = await take_over(dataset, Declared.schema)
+        # Somebody else has the whole table now, which is no role.
+        with pytest.raises(FencedError) as caught:
+            await first.publish([], {"x": "3"}, expected={"x": "2"}, claims=claims)
+        assert carried(caught.value, "role", "holder") == [None, "x"]
+        with pytest.raises(FencedError) as caught:
+            await second.claim({"live/c": None, "live/b": 0})
+        assert carried(caught.value, "role", "epoch", "holder") == ["live/b", 0, first.writer]
+        facts = (await second.refresh()).facts
+        assert facts["x"] == "2" and "y" not in facts and "role/live%2Fc" not in facts
+        [taken] = await second.claim({"live/b": 1})
+        assert (taken.epoch, taken.holder) == (2, second.writer)
+
+    run(main())

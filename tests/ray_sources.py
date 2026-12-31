@@ -9,7 +9,7 @@ import pandas as pd
 import pyarrow as pa
 
 from perper import VirtualDatasetWorker
-from perper.live import LiveShard
+from perper.live import LiveRows, LiveShard
 from support import by
 
 
@@ -126,7 +126,8 @@ class Sums(VirtualDatasetWorker):
 
 class Feed(VirtualDatasetWorker):
     """Live records that a test writes to files, one per shard. Shards have the
-    names of their partitions, with spaces between."""
+    names of their partitions, with spaces between. A record is a key and a number, or a
+    partition with both."""
 
     schema = pa.schema([("seq", pa.int64())])
     params_schema = {"desk": str, "shards": dict}
@@ -157,7 +158,9 @@ class Feed(VirtualDatasetWorker):
                 if isinstance(record, int):
                     self.context.report_progress(record)
                     continue
-                yield record[0], {"seq": record[1]}
+                *partition, key, seq = record
+                found = key, {"seq": seq}
+                yield LiveRows(*partition, found) if partition else found
 
 
 class Shuffled(Feed):

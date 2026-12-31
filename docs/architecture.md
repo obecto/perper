@@ -1001,6 +1001,25 @@ checks the logical parts even when the files have been written successfully.
    the same identifier. Tasks for permanent recording are recovered from their stored configuration.
    The new coordinator checks what is published and assigns only what is necessary. A file in S3
    that is outside the log proves no coverage.
+5. The table also keeps **facts**: named values in its service records, for example the declared
+   gaps of the live input. A **role** is such a fact, `role/<name>`. It stands for a duty that one
+   writer has at a time: `live/<partition>` for the live input of a partition, `canonical` for the
+   work of `CanonicalWriter` (§6.1). Its value is the holder and the epoch, which counts from 1 how
+   often the role has changed hands. A writer claims one or more roles in one transaction without
+   data, all of them or none. The last claim holds. A claim can also require that a certain epoch is
+   still the last one. Claiming a role that the writer still holds changes nothing. A publication
+   names the claims that it depends on. If one of these roles has been taken over, it is refused
+   with `FencedError`, which names the role. The right to write to the whole table (point 2) comes
+   before the roles. When another process opens the table for writing, the earlier one can publish
+   nothing more, whatever roles it has claimed, and the error names no role.
+6. A publication can change facts together with the data, and it can name the values that facts must
+   still have. A fact that it changes must be absent or have the new value already, unless the
+   publication names the earlier value. Otherwise it is refused with `FactChangedError`, and what
+   was computed from the earlier value has to be computed again. The roles are checked first, then
+   the facts, the coverage and the content, all against version `v`. A publication that is already
+   there as a whole, with the same content, succeeds even if a role or a named value has changed
+   since. So it can be repeated after a lost answer. The right to write to the table is checked in
+   this case too.
 
 This contract requires [atomic creation of a new log
 entry](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#creation-of-new-log-entries)
@@ -1531,8 +1550,8 @@ What is left after a crash depends on `LiveConfig` and on the source:
 
 | Setting | Guarantee |
 |---|---|
-| `journal_dir` names a local directory | Every record is synchronized to the journal there before anybody gets it. After a crash of the process, the next capture that finds this directory recovers what was not published. If the disk is lost too, a source with history gives the records again. For any other source, they become a declared gap, except for the late records described below. |
-| `journal_dir=None` | Allowed only for a source with history. Until they are published, the records are only in memory. After a crash they are read from the source again. |
+| `journal_dir` names a local directory | Every record is synchronized to the journal there before anybody gets it. After a crash of the process, the next capture that finds this directory recovers what was not published. If the disk is lost too, a source with history gives the records again on request. For any other source, they become a declared gap, except for the late records described below. |
+| `journal_dir=None` | Allowed only for a source with history. Until they are published, the records are only in memory. After a crash, the source gives them again on request, except for the late records described below. |
 
 The loss of a late record is not always reported if its key is already published. Without a journal,
 only the process that captures remembers that such records still have to be published. With Ray, it

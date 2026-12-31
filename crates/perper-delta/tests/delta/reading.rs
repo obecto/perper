@@ -10,6 +10,7 @@ use perper_delta::reader::{History, ScanRequest};
 use perper_delta::revision::Revision;
 use perper_delta::service::{InputRef, Part};
 use perper_delta::table::{Requirement, Snapshot};
+use perper_delta::terms::Terms;
 use perper_delta::writer::WriterOptions;
 
 use crate::common::*;
@@ -411,7 +412,10 @@ async fn many_ranges(count: i64) -> ManyRanges {
         id: PartId(Digest::from_bytes([2; 32])),
         attempt: attempt(&publisher, 2),
     };
-    publisher.publish_revision(&revision).await.unwrap();
+    publisher
+        .publish_revision(&revision, &Terms::default())
+        .await
+        .unwrap();
     for key in late {
         covered[1].set((key, key), false);
     }

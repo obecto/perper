@@ -15,6 +15,7 @@ use perper_core::identity::{Digest, LogicalPartitionId, PartId, PhysicalPartitio
 use perper_core::interval::{CoverageSet, Interval};
 
 use crate::cache::Unrecorded;
+use crate::clock::bound_by;
 use crate::codec::DurableKey;
 use crate::commit::Outcome;
 use crate::error::{Error, Result};
@@ -24,10 +25,11 @@ use crate::publisher::Publisher;
 use crate::rows::{RowSetDigest, row_index, select_rows, take_rows};
 use crate::schema::{seq_column, with_positions};
 use crate::service::{
-    Attempt, Change, Checkpoint, CoverageRecord, Facts, InputRef, LateRow, Part, RevisionRecord,
+    Attempt, Change, Checkpoint, CoverageRecord, InputRef, LateRow, Part, RevisionRecord,
     ServiceRecord, input_versions,
 };
 use crate::table::{Requirement, Snapshot};
+use crate::terms::Terms;
 use crate::writer::Submission;
 
 /// Rows that belong to keys which are already covered.
@@ -247,6 +249,25 @@ impl<'a, K: DurableKey> LateRows<'a, K> {
         }
     }
 
+    /// Compares the revision with a version of the table.
+    async fn compare<'s>(&self, snapshot: &'s Snapshot<K>) -> Result<Reconciled<'s, K>> {
+        self.check_covered(snapshot)?;
+        let reconciled = self.reconcile(snapshot).await?;
+        let same_id = snapshot
+            .revisions_since(0)
+            .iter()
+            .find(|record| record.id == self.revision.id);
+        if let Some(record) = same_id
+            && (record.partition != self.revision.partition || !reconciled.missing.is_empty())
+        {
+            return Err(self.conflict(format!(
+                "version {} published this revision with other rows",
+                record.version
+            )));
+        }
+        Ok(reconciled)
+    }
+
     /// Looks every row up by its source position. A row that was published had
     /// the same key, inputs and values, or the revision is refused. The record
     /// of its publication tells, because a correction may have replaced it.
@@ -346,94 +367,116 @@ impl<K: DurableKey> Publisher<K> {
     /// Rows are recognized by their source positions. What an earlier revision
     /// has published is compared and left out, also when that revision had
     /// grouped the rows differently.
-    pub async fn publish_revision(&mut self, revision: &Revision<K>) -> Result<Revised<K>> {
-        self.publish_revision_with_facts(revision, &Facts::new())
-            .await
-    }
-
-    /// Like [`Publisher::publish_revision`], and changes facts in the same
-    /// transaction, for example the gap that the rows have filled.
-    pub async fn publish_revision_with_facts(
+    ///
+    /// The facts of the terms change in the same transaction, for example the
+    /// gap that the rows have filled. See [`Publisher::publish_with`].
+    pub async fn publish_revision(
         &mut self,
         revision: &Revision<K>,
-        facts: &Facts,
+        terms: &Terms,
     ) -> Result<Revised<K>> {
         self.check_attempt(revision.attempt)?;
         let late = LateRows::new(self.snapshot(), revision)?;
         for _ in 0..self.max_commit_attempts() {
-            let snapshot = self.refresh().await?.clone();
-            late.check_covered(&snapshot)?;
-            let Reconciled { missing, known } = late.reconcile(&snapshot).await?;
-            let same_id = snapshot
-                .revisions_since(0)
-                .iter()
-                .find(|record| record.id == revision.id);
-            if let Some(record) = same_id
-                && (record.partition != revision.partition || !missing.is_empty())
+            let assembling = self.assemble_revision(&late, terms);
+            let (record, actions) = bound_by(terms.deadline, assembling).await?;
+            if let Some(revised) = self
+                .commit_change("PERPER REVISION", record, actions, terms)
+                .await?
             {
-                return Err(late.conflict(format!(
-                    "version {} published this revision with other rows",
-                    record.version
-                )));
-            }
-            if missing.is_empty()
-                && let Some(record) = known.cloned()
-            {
-                let _ = self.publish_with_facts(&[], facts).await?;
-                return Ok(Revised {
-                    record,
-                    already_published: true,
-                });
-            }
-
-            let rows = late.positioned(&snapshot, &missing)?;
-            let row_digests = RowSetDigest::of_rows(snapshot.schema(), &rows)?;
-            let mut digest = RowSetDigest::default();
-            row_digests.iter().for_each(|row| digest.merge(row));
-            let physical = revision.physical.as_ref().map(|id| id.0.as_str());
-            let mut writer = FileWriter::create(snapshot.schema(), physical)?;
-            writer.write(&rows)?;
-            let local = writer.finish(Origin::Publish, revision.attempt)?;
-            let files = self.upload_all(local.into_iter().collect()).await?;
-            let keys = missing.iter().map(|(index, _)| &late.keys[*index]);
-            let affected: CoverageSet<K> = keys.cloned().map(Interval::point).collect();
-            let record = RevisionRecord {
-                version: snapshot.version() + 1,
-                partition: revision.partition.clone(),
-                affected: affected.intervals().to_vec(),
-                rows: digest.rows(),
-                checksum: digest.checksum(),
-                id: revision.id,
-                inputs: revision.inputs.clone(),
-                change: Change::Late {
-                    rows: missing
-                        .iter()
-                        .zip(&row_digests)
-                        .map(|((index, seq), row)| LateRow {
-                            key: late.keys[*index].clone(),
-                            seq: *seq,
-                            source_position: revision.source_positions[*index].clone(),
-                            checksum: row.checksum(),
-                        })
-                        .collect(),
-                },
-            };
-            let mut records = vec![ServiceRecord::Revision(record.clone())];
-            let new_facts = snapshot.new_facts(facts).into_iter();
-            records.extend(new_facts.map(ServiceRecord::Fact));
-            let lines = service_lines(&records)?;
-            let actions = self
-                .with_service_file(&lines, revision.attempt, &files)
-                .await?;
-            if self.commit("PERPER REVISION", actions).await? == Outcome::Committed {
-                self.refresh().await?;
-                return Ok(Revised {
-                    record,
-                    already_published: false,
-                });
+                return Ok(revised);
             }
         }
         Err(self.contention())
+    }
+
+    /// Commits a change of covered intervals. Without entries the change is
+    /// there, and only the facts can be missing. `None` when another
+    /// transaction was faster.
+    async fn commit_change(
+        &mut self,
+        operation: &'static str,
+        record: RevisionRecord<K>,
+        actions: Option<Vec<Action>>,
+        terms: &Terms,
+    ) -> Result<Option<Revised<K>>> {
+        let already_published = actions.is_none();
+        if let Some(actions) = actions {
+            let outcome = self
+                .commit_before(operation, actions, terms.deadline)
+                .await?;
+            if outcome == Outcome::VersionTaken {
+                return Ok(None);
+            }
+            self.refresh().await?;
+        } else {
+            let _ = self.publish_with(&[], terms).await?;
+        }
+        Ok(Some(Revised {
+            record,
+            already_published,
+        }))
+    }
+
+    /// Compares late rows with the latest version. Returns their record, and
+    /// the log entries unless the rows are there.
+    async fn assemble_revision(
+        &mut self,
+        late: &LateRows<'_, K>,
+        terms: &Terms,
+    ) -> Result<(RevisionRecord<K>, Option<Vec<Action>>)> {
+        let revision = late.revision;
+        let snapshot = self.refresh().await?.clone();
+        let compared = late.compare(&snapshot).await;
+        if let Ok(Reconciled { missing, known }) = &compared
+            && missing.is_empty()
+            && let Some(record) = known
+        {
+            return Ok(((*record).clone(), None));
+        }
+        self.check_terms(terms)?;
+        let Reconciled { missing, .. } = compared?;
+
+        let rows = late.positioned(&snapshot, &missing)?;
+        let row_digests = RowSetDigest::of_rows(snapshot.schema(), &rows)?;
+        let mut digest = RowSetDigest::default();
+        row_digests.iter().for_each(|row| digest.merge(row));
+        let physical = revision.physical.as_ref().map(|id| id.0.as_str());
+        let mut writer = FileWriter::create(snapshot.schema(), physical)?;
+        writer.write(&rows)?;
+        let local = writer.finish(Origin::Publish, revision.attempt)?;
+        let files = self.upload_all(local.into_iter().collect()).await?;
+        let keys = missing.iter().map(|(index, _)| &late.keys[*index]);
+        let affected: CoverageSet<K> = keys.cloned().map(Interval::point).collect();
+        let record = RevisionRecord {
+            version: snapshot.version() + 1,
+            partition: revision.partition.clone(),
+            affected: affected.intervals().to_vec(),
+            rows: digest.rows(),
+            checksum: digest.checksum(),
+            id: revision.id,
+            inputs: revision.inputs.clone(),
+            change: Change::Late {
+                rows: missing
+                    .iter()
+                    .zip(&row_digests)
+                    .map(|((index, seq), row)| LateRow {
+                        key: late.keys[*index].clone(),
+                        seq: *seq,
+                        source_position: revision.source_positions[*index].clone(),
+                        checksum: row.checksum(),
+                    })
+                    .collect(),
+            },
+        };
+        let mut records = vec![ServiceRecord::Revision(record.clone())];
+        let new_facts = snapshot.new_facts(&terms.facts).into_iter();
+        records.extend(new_facts.map(ServiceRecord::Fact));
+        let lines = service_lines(&records)?;
+        let actions = self
+            .with_service_file(&lines, revision.attempt, &files)
+            .await?;
+        Ok((record, Some(actions)))
     }
 
     /// Replaces every row of a covered interval in one transaction.
@@ -447,7 +490,14 @@ impl<K: DurableKey> Publisher<K> {
     /// replaced result is refused as conflicting. So is a correction with the
     /// identity of an earlier one that differs from it in the rows, the input
     /// versions, the source positions, the checkpoints or the artifacts.
-    pub async fn replace_interval(&mut self, correction: &Correction<K>) -> Result<Revised<K>> {
+    ///
+    /// The facts of the terms change in the same transaction. See
+    /// [`Publisher::publish_with`].
+    pub async fn replace_interval(
+        &mut self,
+        correction: &Correction<K>,
+        terms: &Terms,
+    ) -> Result<Revised<K>> {
         let submission = &correction.submission;
         self.verify(submission)?;
         let [part] = submission.parts.as_slice() else {
@@ -456,72 +506,86 @@ impl<K: DurableKey> Publisher<K> {
                 submission.parts.len()
             )));
         };
-        let conflict = |reason: String| Error::ConflictingContent {
-            partition: part.partition.0.clone(),
-            interval: part.interval.to_string(),
-            reason,
-        };
         for _ in 0..self.max_commit_attempts() {
-            let snapshot = self.refresh().await?.clone();
-            let record = RevisionRecord {
-                version: snapshot.version() + 1,
-                partition: part.partition.clone(),
-                affected: vec![part.interval.clone()],
-                rows: part.rows,
-                checksum: part.checksum,
-                id: correction.id,
-                inputs: part.inputs.clone(),
-                change: Change::Correction {
-                    evidence: part.evidence().map(Checkpoint::from).collect(),
-                },
-            };
-            let revisions = snapshot.revisions_since(0);
-            if let Some(earlier) = revisions.iter().find(|earlier| earlier.id == correction.id) {
-                let same = RevisionRecord {
-                    version: earlier.version,
-                    inputs: earlier.inputs.clone(),
-                    ..record
-                };
-                if same != *earlier
-                    || input_versions(&part.inputs) != input_versions(&earlier.inputs)
-                {
-                    let version = earlier.version;
-                    return Err(conflict(format!(
-                        "version {version} published this correction with other content or evidence"
-                    )));
-                }
-                return Ok(Revised {
-                    record: same,
-                    already_published: true,
-                });
-            }
-            snapshot.check_unchanged_since(correction.based_on, part)?;
-            self.check_uploads(submission).await?;
-
-            let (mut actions, kept) = self.without_rows(&snapshot, submission, part).await?;
-            let (removed, mut lines) = without_coverage(&snapshot, part).await?;
-            actions.extend(removed);
-            lines.extend(service_lines(&[
-                ServiceRecord::Coverage(CoverageRecord {
-                    version: record.version,
-                    part: part.clone(),
-                }),
-                ServiceRecord::Revision(record.clone()),
-            ])?);
-            let files: Vec<_> = kept.into_iter().chain(submission.files.clone()).collect();
-            let added = self
-                .with_service_file(&lines, submission.attempt, &files)
-                .await?;
-            actions.extend(added);
-            if self.commit("PERPER CORRECTION", actions).await? == Outcome::Committed {
-                self.refresh().await?;
-                return Ok(Revised {
-                    record,
-                    already_published: false,
-                });
+            let assembling = self.assemble_correction(correction, part, terms);
+            let (record, actions) = bound_by(terms.deadline, assembling).await?;
+            if let Some(revised) = self
+                .commit_change("PERPER CORRECTION", record, actions, terms)
+                .await?
+            {
+                return Ok(revised);
             }
         }
         Err(self.contention())
+    }
+
+    /// Compares a correction with the latest version. Returns its record, and
+    /// the log entries unless it was published.
+    async fn assemble_correction(
+        &mut self,
+        correction: &Correction<K>,
+        part: &Part<K>,
+        terms: &Terms,
+    ) -> Result<(RevisionRecord<K>, Option<Vec<Action>>)> {
+        let submission = &correction.submission;
+        let snapshot = self.refresh().await?.clone();
+        let record = RevisionRecord {
+            version: snapshot.version() + 1,
+            partition: part.partition.clone(),
+            affected: vec![part.interval.clone()],
+            rows: part.rows,
+            checksum: part.checksum,
+            id: correction.id,
+            inputs: part.inputs.clone(),
+            change: Change::Correction {
+                evidence: part.evidence().map(Checkpoint::from).collect(),
+            },
+        };
+        let revisions = snapshot.revisions_since(0);
+        let earlier = revisions.iter().find(|earlier| earlier.id == correction.id);
+        if let Some(earlier) = earlier {
+            let same = RevisionRecord {
+                version: earlier.version,
+                inputs: earlier.inputs.clone(),
+                ..record.clone()
+            };
+            if same == *earlier && input_versions(&part.inputs) == input_versions(&earlier.inputs) {
+                return Ok((same, None));
+            }
+        }
+        self.check_terms(terms)?;
+        if let Some(earlier) = earlier {
+            return Err(Error::ConflictingContent {
+                partition: part.partition.0.clone(),
+                interval: part.interval.to_string(),
+                reason: format!(
+                    "version {} published this correction with other content or evidence",
+                    earlier.version
+                ),
+            });
+        }
+        snapshot.check_unchanged_since(correction.based_on, part)?;
+        self.check_uploads(submission).await?;
+
+        let (mut actions, kept) = self.without_rows(&snapshot, submission, part).await?;
+        let (removed, mut lines) = without_coverage(&snapshot, part).await?;
+        actions.extend(removed);
+        let mut records = vec![
+            ServiceRecord::Coverage(CoverageRecord {
+                version: record.version,
+                part: part.clone(),
+            }),
+            ServiceRecord::Revision(record.clone()),
+        ];
+        let new_facts = snapshot.new_facts(&terms.facts).into_iter();
+        records.extend(new_facts.map(ServiceRecord::Fact));
+        lines.extend(service_lines(&records)?);
+        let files: Vec<_> = kept.into_iter().chain(submission.files.clone()).collect();
+        let added = self
+            .with_service_file(&lines, submission.attempt, &files)
+            .await?;
+        actions.extend(added);
+        Ok((record, Some(actions)))
     }
 
     /// Removes the files with rows of the part. Returns the entries for that
