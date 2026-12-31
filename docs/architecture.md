@@ -123,11 +123,11 @@ the tasks are not part of the request.
   reads with `async for`. Every enumeration has its own position. Stopping one releases only its own
   interest.
 - **`VirtualDataset`** is the client object for history and for filling intervals. For a durable
-  dataset, `ensure_data(a, b)` succeeds when the whole interval is published and checked, including
-  the parts that are proven to be empty. `dataset.to_stream()` returns a `VirtualDatasetStream`. An
-  enumeration can itself trigger the filling and read the first published subinterval while the next
-  one is still being computed. A client that first awaits `ensure_data` and then starts to enumerate
-  chooses to wait for the whole interval.
+  dataset, `ensure_data(a, b)` succeeds when the whole interval is covered, including the parts that
+  are proven to be empty and the declared gaps (§5.4). `dataset.to_stream()` returns a
+  `VirtualDatasetStream`. An enumeration can itself trigger the filling and read the first published
+  subinterval while the next one is still being computed. A client that first awaits `ensure_data`
+  and then starts to enumerate chooses to wait for the whole interval.
 
 | Operation | Behavior |
 |---|---|
@@ -413,7 +413,7 @@ has asked for data of device B yet. The name is registered once. The two new ope
 | How is a particular stream specified? | `resolver.get_metadata("measurements")` | Name, version, parameters with types and initial values, key, schema or the rule for it, support for history and live input. |
 | What is already stored? | `await resolver.list_instances("measurements", device="A")` | A list of `VirtualDataset` for the published datasets that match the given parameters. |
 | What is not covered? | `await dataset.find_gaps(0, 299)` | The uncovered intervals in the chosen version of this dataset. |
-| Where may records be missing? | `await dataset.find_incomplete(0, 299)` | The uncovered intervals and the declared gaps of the live input, in the same version (§5.4). |
+| What is not covered or is a declared gap? | `await dataset.find_incomplete(0, 299)` | The uncovered intervals and the declared gaps of the live input, in the same version (§5.4). |
 | Which version should I fix? | `await dataset.latest_version()` or `await dataset.describe_version(17)` | `DatasetVersion`: stream, table, generation, version of the table, of the code and of the schema. |
 | What was it computed from? | `await dataset.parts(0, 299, version=17)` | The whole published parts: interval, number of rows, checksum and the versions of the inputs by role. |
 
@@ -424,8 +424,9 @@ history, a reader is enough. Filling also needs the code of the producer (§3.2)
 and parameters, the client can use `get_dataset` directly, also for device B, which has no data.
 
 With the confirmed history `[0, 99]` and `[200, 299]`, the check returns `[(100, 199)]`. After
-partial filling, only the unconfirmed remainder is shown. Once the whole interval is confirmed, even
-if it is empty, the result is `[]`. The query does not reserve intervals for work (§4.3).
+partial filling, only the uncovered remainder is shown. Once the whole interval is covered, even if
+it is empty or has a declared gap, the result is `[]`. The query does not reserve intervals for work
+(§4.3).
 
 Looking around reads only descriptors, the log and the necessary service records. It creates no
 table, stores no protection of a version, does not start Ray, does not connect to the source and
@@ -941,7 +942,7 @@ is recorded separately.
 | Reserved for planning, assigned or running | A compatible reader joins. After an unclear or lost attempt, the progress is reconciled before a retry. During that time, the interval stays reserved. |
 | Accepted for publication | The checked description stays with the coordinator. The worker can go on with another part. A new reader waits for the same publication. |
 | Outcome of the publication unknown | After a lost answer, the log is checked. Until this is settled, no success is recorded, and the same part is not assigned for writing again. |
-| Covered | It is read from the chosen version. With zero rows, there is an explicit confirmation of an empty interval. |
+| Covered | It is read from the chosen version. With zero rows, it was published as empty, or it is a declared gap, which `find_incomplete` shows (§5.4). |
 
 **The boundary of completeness.** The source declares how it proves the end, for example by
 exhausted pages in a fixed archive or a confirmed sequence of input positions. If completeness is
@@ -958,7 +959,9 @@ these files proves coverage.
 
 The end of a batch, the last key seen, a successful upload and the absence of rows do not by
 themselves prove completeness. A derived result requires coverage of all necessary input sections,
-the lookback included. A filter can rightly give zero rows.
+the lookback included. A filter can rightly give zero rows. Coverage does not prove that every
+single record is stored: there can be a declared gap (§5.4), and a late record of a live input can
+still wait for its publication (§6.2).
 
 ### 5.2. One visible result after a retry
 
@@ -1108,13 +1111,14 @@ request. Only when assigning does the coordinator also subtract the work that ha
   Refused access, a missing fixed version, a mismatched identity or a failed check are reported as
   an error.
 
-**Published does not mean complete.** A declared gap of a live input is published without the
-records that are missing. That is why `find_gaps` does not return it, reading passes through it, and
+**Published does not mean complete.** A declared gap of a live input is published although records
+in it may be lost. That is why `find_gaps` does not return it, reading passes through it, and
 `ensure_data` does not ask the source for it again. `find_incomplete` returns the uncovered
-intervals and the declared gaps together, for the same partitions and version. Outside them, the
-absence of records means that the source had none. A gap of an input cannot be seen in the dataset
-that is computed from it, so the input has to be asked too. The result is not meant for a loop with
-`ensure_data`: only `fill_gap` closes a declared gap.
+intervals and the declared gaps together, for the same partitions and version. Outside them, this
+version knows of no loss. That does not prove that every record is stored: a late record may still
+wait for its publication, and the loss of a late record is not always reported (§6.2). A gap of an
+input cannot be seen in the dataset that is computed from it, so the input has to be asked too. The
+result is not meant for a loop with `ensure_data`: only `fill_gap` closes a declared gap.
 
 **The position is with the reader.** Every `VirtualDatasetStream` reads through the Delta adapter
 and the common local file cache. Every enumeration remembers its version, partition and next
@@ -1502,21 +1506,23 @@ A subscription gives these events, which are classes in `perper.live`:
 | Event | What it says |
 |---|---|
 | `Rows` | New records of one partition. A live record that is given at once also has the name of its input. Records from the storage, and those that `ordered` has put in order, have none. |
-| `Watermark` | All inputs of the partition are complete up to this key. It does not say that the records are published. |
+| `Watermark` | All inputs of the partition have reported that they are done up to this key. It does not say that the records are published. Some may be lost in declared gaps, and a late record can still come. |
 | `Gap` | In these keys, records may be missing for good. It names the input, the symbols and the reason. A subscriber can have received some of these records earlier, although they are not in the table. |
 | `Uncaptured` | Nobody has stored these keys: the capture began later or stood still. |
 | `Invalidated` | Among keys that were already given, the table has changed. It names the intervals and the version. Whoever needs them reads them again. |
 | `Interrupted` | An input has failed and is being started again. |
 | `SplicePending` | The partition is waiting for a change between two captures (§6.1). It is given only with `poll_interval`. |
-| `Ended` | The input of these partitions has ended, and nothing from it waits for publication any more. What was lost before stays a declared gap. |
+| `Ended` | The input of these partitions has ended, and Perper knows of nothing from it that still waits for publication. It does not prove that a particular record is stored: declared gaps may remain, and the loss of a late record is not always reported (see below). |
 
 There is no event for each publication: a subscriber is not told which of the records that it got
-early are published by now. The coverage does not tell this either. `find_gaps` checks only the
-coverage, and the keys of a declared gap count as covered, although records in them may be lost.
-`find_incomplete` shows the declared gaps too. Whether a particular record is published can be seen
-only in the stored rows themselves: the application reads them from the table, for example with
-`to_stream(pin=False)`, and looks for the record. Until it has found the record there, its own copy
-can be the only one. A subscription with `poll_interval` gives only rows that are already stored.
+early are published by now. `Watermark`, `Ended`, the absence of a `Gap` and the coverage do not
+tell this either. `find_gaps` checks only the coverage, and the keys of a declared gap count as
+covered, although records in them may be lost. `find_incomplete` shows the declared gaps too, but
+where it shows none, a late record may still wait for its publication. Whether a particular record
+is published can be seen only in the stored rows themselves: the application reads them from the
+table, for example with `to_stream(pin=False)`, and looks for the record. Until it has found the
+record there, its own copy can be the only one. A subscription with `poll_interval` gives only rows
+that are already stored.
 
 Perper does not follow what a subscriber computes from early records. After a `Gap` or
 `Invalidated`, the subscriber itself decides which of its results no longer hold.
@@ -1525,13 +1531,13 @@ What is left after a crash depends on `LiveConfig` and on the source:
 
 | Setting | Guarantee |
 |---|---|
-| `journal_dir` names a local directory | Every record is synchronized to the journal there before anybody gets it. After a crash of the process, the next capture that finds this directory recovers what was not published. If the disk is lost too, a source with history gives the records again. For any other source, they become a declared gap. |
+| `journal_dir` names a local directory | Every record is synchronized to the journal there before anybody gets it. After a crash of the process, the next capture that finds this directory recovers what was not published. If the disk is lost too, a source with history gives the records again. For any other source, they become a declared gap, except for the late records described below. |
 | `journal_dir=None` | Allowed only for a source with history. Until they are published, the records are only in memory. After a crash they are read from the source again. |
 
-There is one exception without a journal. For late records with keys that are already published,
-only the process that captures remembers that they still have to be published. With Ray, it is the
-process of the coordinator. If this process is lost, nobody knows of these keys any more, and no gap
-is reported.
+The loss of a late record is not always reported if its key is already published. Without a journal,
+only the process that captures remembers that such records still have to be published. With Ray, it
+is the process of the coordinator. If this process is lost, nobody knows of these keys any more, and
+no gap is reported. The same can happen with a journal if its disk is lost.
 
 The rest of this section describes the capture with a journal.
 The Perper adapter in the live worker keeps and synchronizes the journal, outside the embedded loop.
@@ -1638,7 +1644,7 @@ goal.
 | Lookback and state | For equal inputs, the whole interval, different divisions, a restart from a checkpoint and feeding record by record give the same result. |
 | Correction | For a window of three consecutive measurements, correcting a value affects only the windows that contain it. The old read stays repeatable if the version is kept. |
 | Crash and retry | An interruption before and after the version is written, a lost confirmation, an old and a new publisher at the same time and partial overlap do not lead to duplicated results or false coverage. |
-| Subscription | A batch during catching up, equal keys, a slow client, an interruption and joining again give an accountable sequence of positions, without a silent gap. |
+| Subscription | A batch during catching up, equal keys, a slow client, an interruption and joining again give an accountable sequence of positions. The gaps that Perper knows of are declared (§6.2). |
 | Loss of a machine | With an input that can be repeated, what was unpublished is recovered. With an input that cannot be recovered, the last safe position and the known boundaries of the gap are stated. The result affected has no durable confirmation. |
 | Maintenance | A cleared cache, joined files and a checkpoint of Delta do not change the result or the positions. An expired version is reported as unavailable. |
 
