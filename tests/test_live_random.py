@@ -5,7 +5,10 @@ other and crash. Whatever happens, these rules hold for the gaps in the table:
    publish them with their records.
 2. What a source reports as lost for keys that were published by then stays declared,
    whoever has published them.
-3. Any other key that somebody has published with all of its records has no gap.
+3. Any other key that somebody has published with all of its records has no gap. One that
+   is not needed may stay in two cases, in which the keys may have been published without it:
+   the source had called them complete before it reported them as lost, or a journal with
+   little room has noted several gaps in fewer words, with one such key for all of them.
 4. A record that was captured, or whose key is covered, is there or is in a gap. It is
    there once if it has an identity, and otherwise not more often than it was given.
 
@@ -38,7 +41,7 @@ from live_support import (
 )
 
 from perper import LocalBackend
-from perper.errors import FencedError
+from perper.errors import ConflictingContentError, FencedError, StorageError
 from perper.live import LiveConfig, LiveRows
 from perper.live.journal import Journal
 from perper.live.link import LinkLost
@@ -96,6 +99,31 @@ FOUND = {
             ("own", [("progress", "a", 29)], None),
         ],
     ),
+    # Then the next publication is refused, and the journal begins a segment.
+    "lost after no answer": (
+        ({"a": ["x", "y"]}, ()),
+        {"a": {"x": [1], "y": [1, *range(21, 41)]}},
+        [
+            (
+                "own",
+                [
+                    ("row", "a", "x", 1),
+                    ("row", "a", "y", 1),
+                    ("progress", "a", 11),
+                    ("publish",),
+                    ("progress", "a", 20),
+                    ("unanswered", True),
+                    ("gap", "a", 13, 14),
+                    ("lose", "x"),
+                    ("publish",),
+                    *(("row", "a", "y", key) for key in range(21, 41)),
+                    ("publish",),
+                ],
+                None,
+            ),
+            ("own", [("progress", "a", 50), ("publish",)], None),
+        ],
+    ),
 }
 
 
@@ -131,19 +159,23 @@ def make_plan(seed):
                 to = at[journal][shard] + chance.randint(1, 25)
                 steps += advance(journal, shard, to, chance.random() < 0.6)
             elif what < 0.65:
-                first = at[journal][shard] + 1
-                at[journal][shard] += chance.randint(1, 8)
+                # It can also begin with keys that were called complete.
+                first = max(1, at[journal][shard] + 1 - chance.choice([0, chance.randint(1, 15)]))
+                at[journal][shard] = max(at[journal][shard], first + chance.randint(0, 7))
                 steps.append(("gap", shard, first, at[journal][shard]))
             elif what < 0.7:
                 found = [(k, p) for p, keys in source[shard].items() for k in keys]
                 key, partition = min(each for each in found if each[0] > at[journal][shard])
                 steps += advance(journal, shard, key - 1, True)
                 steps.append(("large", shard, partition, key))
+                steps += [("row", shard, p, k) for k, p in found if k == key and p != partition]
                 at[journal][shard] = key
             elif what < 0.85:
                 steps.append(("lose", chance.choice(["x", *layout["a"]])))
-            else:
+            elif what < 0.93:
                 steps.append(("publish",))
+            else:
+                steps.append(("unanswered", chance.random() < 0.5))
         # Right before or after something is written, at the end, or not at all.
         crash = chance.choice([None, None, chance.randint(1, 30), chance.randint(1, 60), 0])
         captures.append((journal, steps, crash))
@@ -170,12 +202,18 @@ class Crash:
 
 
 class Watched:
-    """A publisher that somebody can come before, or a crash. It tells what each version
-    has."""
+    """A publisher that somebody can come before, or a crash, and that may not answer. It
+    tells what each version has."""
 
-    def __init__(self, publisher, crash, tell_version):
-        self._publisher, self._crash, self._tell_version = publisher, crash, tell_version
+    def __init__(self, publisher, crash, tell, tell_version):
+        self._publisher, self._crash = publisher, crash
+        self._tell, self._tell_version = tell, tell_version
         self.competitors = []
+        self.answers = True
+        #: Without answers the next publication may still be made.
+        self.makes_one = False
+        #: What ends a capture without a loss.
+        self.ends_with = (FencedError, LinkLost)
 
     def __getattr__(self, name):
         found = getattr(self._publisher, name)
@@ -183,14 +221,22 @@ class Watched:
             return found
 
         async def call(*args, **options):
-            if name != "claim":
+            is_answered = self.answers or name == "claim"
+            if is_answered and name != "claim":
                 while self.competitors:
                     await self.competitors.pop(0)(self._publisher)
             self._crash()
-            result = await found(*args, **options)
-            if name != "claim":
-                await self._tell_version()
+            if is_answered or self.makes_one:
+                if not is_answered:
+                    # The same keys look different if records have come when it is repeated.
+                    self.ends_with += (ConflictingContentError,)
+                self.makes_one = False
+                result = await found(*args, **options)
+                if name != "claim":
+                    await self._tell_version()
             self._crash()
+            if not is_answered:
+                raise StorageError("there was no answer")
             return result
 
         return call
@@ -235,7 +281,7 @@ async def capture(path, kind, journal, steps, moment, tell):
     crash_in_journal(crash)
     lease = await dataset.start_live()
     [current] = dataset._backend._runs.values()
-    current._publisher = watched = Watched(current._publisher, crash, tell_version)
+    current._publisher = watched = Watched(current._publisher, crash, tell, tell_version)
     hub = current._live
     is_over = asyncio.ensure_future(hub._closed.wait())
     await hub._ready.wait()
@@ -250,7 +296,8 @@ async def capture(path, kind, journal, steps, moment, tell):
 
             if hub._lanes[step[0]].lost is None:
                 watched.competitors.append(lose)
-        elif what == "publish":
+        elif what in ("publish", "unanswered"):
+            watched.answers, watched.makes_one = what == "publish", step == [True]
             doing = asyncio.ensure_future(hub._publish_now())
             await asyncio.wait([doing, is_over], return_when=asyncio.FIRST_COMPLETED)
             doing.cancel()
@@ -271,9 +318,10 @@ async def capture(path, kind, journal, steps, moment, tell):
         tell("is safe", number)
     if moment == 0:
         os._exit(7)
+    watched.answers = True
     await dataset.stop_live(lease)
     await is_over
-    if hub._failure is not None and not isinstance(hub._failure, FencedError | LinkLost):
+    if hub._failure is not None and not isinstance(hub._failure, watched.ends_with):
         raise hub._failure
     await dataset.close()
 
@@ -333,8 +381,11 @@ class Account:
         #: The same of what is published.
         self.known, self.kept = set(), set()
         # The published keys that the source has called lost, and those of which a capture
-        # may have heard it right before a crash.
+        # may have heard it right before a crash, or could not tell whether they were
+        # published.
         self.reported, self.maybe_reported = set(), set()
+        #: By journal the last key that was called complete.
+        self.closed = Counter()
         self.given = Counter()
 
     def publish(self, journal, keys):
@@ -357,7 +408,9 @@ class Connection:
             for partition, account in accounts.items():
                 late = {key for key in keys if key <= max(there[partition], default=0)}
                 account.maybe_reported |= late
+                account.maybe_reported |= {key for key in keys if key <= account.closed[journal]}
                 account.reported |= late if is_safe else set()
+                account.seen[journal] -= keys  # They may have been called complete before.
                 self.left_out[partition] |= keys
             through = step[1]
         elif kind == "progress":
@@ -376,6 +429,8 @@ class Connection:
             elif is_safe and partition in accounts:
                 accounts[partition].taken[journal].add(key)
         self.closed = max(through, self.closed or 0)
+        for account in accounts.values():
+            account.closed[journal] = max(account.closed[journal], through)
         if is_safe and self.first:
             for partition, account in accounts.items():
                 keys = {*range(self.first, self.closed + 1)}
@@ -394,7 +449,7 @@ def run_plan(path, kind, source, captures):
         else:
             told = in_process(path, capture, kind, journal, steps, moment)
         connections, lost = defaultdict(Connection), set()
-        for event, *what in told:
+        for event, *what in [*told, ("over",)]:
             if event == "lost":
                 lost.add(what[0])
             elif event == "version":

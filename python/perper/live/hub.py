@@ -28,7 +28,7 @@ from collections.abc import AsyncIterator, Callable, Collection, Iterable, Itera
 from dataclasses import asdict, dataclass, field, fields, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeAlias
 
 from perper import _core, _frames
 from perper._aio import Paced, closing, completed, end_tasks, paced
@@ -120,6 +120,11 @@ class ShardReport:
     through_key: int | None
 
 
+#: Facts for the next version by their names. Before the text of a gap there is the last key
+#: up to which the table can have its keys without it, see :attr:`_Entry.complete`.
+_Waiting: TypeAlias = Mapping[str, tuple[int, str | None]]
+
+
 @dataclass(frozen=True)
 class LiveRest:
     """What a hub has not published yet and has no journal for."""
@@ -127,7 +132,8 @@ class LiveRest:
     #: Keys that may be published without all of their rows, as a partition with
     #: the first and the last one. The history has the rows.
     spans: tuple[tuple[str, int, int], ...] = ()
-    facts: Mapping[str, str | None] = field(default_factory=dict)
+    #: See :data:`_Waiting`.
+    facts: _Waiting = field(default_factory=dict)
 
     def shortened(self) -> LiveRest:
         """The same with a limited number of spans in each partition."""
@@ -370,9 +376,9 @@ class _Entry:
     offsets: list[int] | None = None
     #: The entries whose rows were joined to the original ones here, if there are several.
     origins: _Origins | None = None
-    #: Of a gap, the last key that was complete or published when it came. Up to there the
-    #: table can have the keys without it. An earlier release did not note this.
-    complete: int = _LAST_KEY
+    #: Of a gap, the last key that was complete or published when it came, if some of its
+    #: own were. Up to there the table can have them without it.
+    complete: int = events.BEFORE_ALL
 
     def meta(self) -> dict[str, Any]:
         """Everything but the number and the rows."""
@@ -385,6 +391,7 @@ class _Entry:
         marks = _Marks(**meta["marks"])
         position, keys = tuple(meta["position"]), tuple(meta["keys"])
         known = {**meta, "marks": marks, "position": position, "keys": keys}
+        known.setdefault("complete", _LAST_KEY)  # An earlier release did not note it.
         return cls(**known, rows=rows, number=number)
 
     def encode(self) -> bytes:
@@ -451,11 +458,10 @@ class _Lane:
     unsure: list[_Entry] = field(default_factory=list)
     #: The last key that is published, or the one before the first.
     published: int | None = None
+    #: Whether it is the one before the first, and the table has no key yet.
+    is_empty: bool = False
     #: The last key that the writer has.
     pushed: int | None = None
-    #: The last key of a publication that may be under way. A gap that comes meanwhile is
-    #: not in it.
-    offered: int | None = None
     is_assigned: bool = False
     #: The records that are not published, in the order of their arrival.
     held: deque[_Entry] = field(default_factory=deque)
@@ -833,8 +839,7 @@ class LiveHub:
         self._placed: defaultdict[str, dict[str, Any]] = defaultdict(dict)
         # Whether some of them wait for the end of a read of the history.
         self._waits_for_reads = False
-        # Facts for the next version, with the number of the entry they are from.
-        self._facts: dict[str, tuple[int, str | None]] = {}
+        self._facts: dict[str, tuple[int, str | None]] = {}  # See _Waiting.
         # Since when some of them wait that no new keys have to come with.
         self._facts_since: float | None = None
         # The names of those that an earlier capture without a journal has left.
@@ -1179,11 +1184,11 @@ class LiveHub:
     def _rest(self) -> LiveRest:
         """What is not published and in no journal. The history has every row, but
         nobody reads it again for published keys."""
-        entries, facts = [*self._owed], {n: value for n, (_, value) in self._facts.items()}
+        entries, facts = [*self._owed], dict(self._facts)
         if self._journal is not None:
             entries = [] if self._is_owed_noted else entries
             # The journal has only its own ones for sure.
-            facts = {name: value for name, value in facts.items() if name in self._left_facts}
+            facts = {name: fact for name, fact in facts.items() if name in self._left_facts}
         else:
             entries += self._late
             entries += [entry for entry in self._arriving if entry.kind == "late"]
@@ -1195,6 +1200,7 @@ class LiveHub:
         spans = []
         for partition, lane in self._lanes.items():
             if lane.lost is not None:
+                facts = _without_partition(facts, partition)  # Also before this hub has.
                 continue
             own = [entry for entry in entries if entry.partition == partition]
             spans += [(partition, *span) for span in _few_spans(own, lane.known_through)]
@@ -1541,8 +1547,10 @@ class LiveHub:
             lanes[partition] = None if None in starts else min(starts)
             ends = [_known_in(state).get(partition) for state, *_ in parts]
             known[partition] = max((key for key in ends if key is not None), default=None)
-        facts = {name: text for state, *_ in parts for name, text in state["facts"].items()}
-        state = {"shards": begun, "lanes": lanes, "facts": facts, "applied": 0, "known": known}
+        facts = {}
+        for state, *_ in parts:
+            facts |= _facts_in(state, known)
+        state = {"shards": begun, "lanes": lanes, "known": known, **_noted(facts), "applied": 0}
         stops = [_Stop(0, *pair, through) for pair, through in dropped.items()]
         return state, joined, [entry for *_, owed in parts for entry in owed], stops
 
@@ -1554,7 +1562,7 @@ class LiveHub:
         keys = _least(marks.closed) + 1, key - 1
         if _least(marks.highest) > _least(marks.closed):
             keys = marks.highest, max(marks.highest, key - 1)
-        gap = _Entry("gap", name, marks, keys=keys, reason="reconnect")
+        gap = _Entry("gap", name, marks, keys=keys, reason="reconnect", complete=_LAST_KEY)
         partitions = self._shards[name].spec.partitions if keys[0] <= keys[1] else ()
         return [replace(gap, partition=partition) for partition in partitions]
 
@@ -1580,6 +1588,7 @@ class LiveHub:
                         reason="reconnect",
                         note="9" * 6,
                         number=low,
+                        complete=low,
                     )
                     for name, shard in self._shards.items()
                     for p in shard.spec.partitions
@@ -1609,15 +1618,16 @@ class LiveHub:
 
         def without_rows(entry: _Entry) -> _Entry:
             if entry.kind == "gap" and entry.keys[0] <= entry.complete and not self._replayable:
-                return entry
+                return replace(entry, keys=(entry.keys[0], min(entry.keys[1], entry.complete)))
             marks = _Marks() if self._replayable else entry.marks
             return _Entry("close", entry.shard, marks, number=entry.number)
 
-        facts, known = state["facts"], _known_in(state)
+        known = _known_in(state)
+        facts = _facts_in(state, known)
         for partition in lost:
-            facts = _without_partition(facts, partition, _least(known.get(partition)))
+            facts = _without_partition(facts, partition)
         lanes = {name: key for name, key in state["lanes"].items() if name not in lost}
-        found = {**state, "facts": facts, "lanes": lanes, "known": known}
+        found = {**state, "lanes": lanes, "known": known, **_noted(facts)}
         if self._replayable:
             found["shards"] = {}
         return found, [without_rows(entry) if is_old(entry) else entry for entry in entries]
@@ -1642,38 +1652,39 @@ class LiveHub:
                 found[stop.shard, stop.partition] = through
         return found
 
-    def _still_missing(self, gap: _Entry, known_through: int) -> list[_Entry]:
-        """What a gap in the journal still has to declare. Its keys after ``known_through``
-        were not published when it came. By now they are only together with it, or by
-        somebody else, who has them or says what is missing. Those before that key were
-        published without it."""
+    def _still_missing(self, gap: _Entry) -> list[_Entry]:
+        """What a gap in the journal still has to declare. Its keys after ``complete`` were
+        not published when it came. By now they are only together with it, or by somebody
+        else, who has them or says what is missing. Those before that key were published
+        without it."""
         lane = self._lanes[gap.partition]
         covered, (first, last) = _least(lane.covered), gap.keys
-        if covered <= known_through:
-            return [gap]
-        fresh = max(first, known_through + 1)
+        if covered <= gap.complete:
+            return [replace(gap, complete=covered)]  # Nobody but this capture goes on.
+        fresh = max(first, gap.complete + 1)
         cut = [(max(fresh, low), min(last, high)) for low, high in lane.holes]
         lane.earlier_gaps += [replace(gap, keys=keys) for keys in cut if keys[0] <= keys[1]]
-        parts = (first, min(last, known_through)), (max(first, covered + 1), last)
+        parts = (first, min(last, gap.complete)), (max(first, covered + 1), last)
         return [replace(gap, keys=keys) for keys in parts if keys[0] <= keys[1]]
 
-    def _missing_facts(self, state: dict[str, Any]) -> dict[str, str | None]:
-        """The facts in a state, with what the gaps among them still have to declare."""
-        facts = dict(state["facts"])
-        known = _known_in(state)
-        for name, gap in events.gaps_among(facts).items():
-            if gap.partition not in self._lanes or gap.shard not in self._shards:
-                continue
-            keys, note = (gap.from_key, gap.to_key), str(gap.occurrence)
-            entry = _Entry(
-                "gap", gap.shard, _Marks(), gap.partition, keys=keys, reason=gap.reason, note=note
-            )
-            parts = self._still_missing(entry, _least(known.get(gap.partition)))
-            if parts != [entry]:
-                del facts[name]
-                left = [replace(gap, from_key=p.keys[0], to_key=p.keys[1]) for p in parts]
-                facts |= {part.own_name: part.to_fact() for part in left}
-        return facts
+    def _still_waiting_of(self, name: str, complete: int, text: str | None) -> _Waiting:
+        """What a fact that an earlier capture has left still has to declare: a gap without
+        the parts that were filled or are not missing any more."""
+        gaps = events.gaps_among({name: text})
+        if not gaps:
+            return {name: (complete, text)}
+        [gap] = gaps.values()
+        keys, note = (gap.from_key, gap.to_key), str(gap.occurrence)
+        entry = _Entry("gap", gap.shard, _Marks(), gap.partition, keys=keys, reason=gap.reason)
+        parts = [replace(entry, note=note, complete=complete)]
+        if gap.partition in self._lanes and gap.shard in self._shards:
+            parts = self._still_missing(parts[0])
+        found = {}
+        for part in parts:
+            missing = replace(gap, from_key=part.keys[0], to_key=part.keys[1])
+            for left in missing.beyond(self._losses.filled):
+                found[left.own_name] = part.complete, left.to_fact()
+        return found
 
     def _recover(self, recovered: Recovered, rest: LiveRest) -> None:
         """Continues with what earlier captures have left, in the journal or not."""
@@ -1705,6 +1716,7 @@ class LiveHub:
                 begun = state["lanes"].get(partition)
             if begun is not None and not self._replayable:
                 lane.published = lane.pushed = begun
+                lane.is_empty = lane.covered is None
                 if known.get(partition) is None:
                     # It began while the table was empty, and somebody else has published
                     # since. So it did not say what it lacks before its first key.
@@ -1712,11 +1724,12 @@ class LiveHub:
                         first, through = firsts.get(shard.name), shard.dropped.get(partition)
                         if first is not None and first - 1 > max(begun, _least(through)):
                             shard.dropped[partition] = first - 1
-        left = self._without_fills(rest.facts)
-        facts = {**left, **self._without_fills(self._missing_facts(state))}
-        self._left_facts = frozenset(left)
-        self._facts = {name: (0, value) for name, value in facts.items()}
-        for gap in events.gaps_among(facts).values():
+        for name, fact in {**rest.facts, **_facts_in(state, known)}.items():
+            found = self._still_waiting_of(name, *fact)
+            self._facts |= found
+            if name in rest.facts:
+                self._left_facts |= found.keys()
+        for gap in events.gaps_among(_texts(self._facts)).values():
             self._losses.declare(gap)
         self._next_number = self._applied = state["applied"]
         self._declare_dropped()
@@ -1778,7 +1791,7 @@ class LiveHub:
         if entry.kind != "gap":
             return [entry]
         close = _Entry("close", entry.shard, entry.marks, number=entry.number)
-        return self._still_missing(entry, entry.complete) or [close]
+        return self._still_missing(entry) or [close]
 
     def _to_compare(self, lane: _Lane) -> list[_Entry]:
         """The recovered rows whose keys are published, as late ones that are compared with
@@ -1791,13 +1804,6 @@ class LiveHub:
             journals[entry.reason].append(entry)
         lane.unsure = []
         return [part for rows in journals.values() for part in _by_keys(rows, most)]
-
-    def _without_fills(self, facts: Mapping[str, str | None]) -> dict[str, str | None]:
-        """Facts of an earlier capture without the gaps that were filled since."""
-        gaps = events.gaps_among(facts)
-        left = [part for gap in gaps.values() for part in gap.beyond(self._losses.filled)]
-        others = {name: value for name, value in facts.items() if name not in gaps}
-        return {**others, **{gap.own_name: gap.to_fact() for gap in left}}
 
     # Shards
 
@@ -2359,7 +2365,7 @@ class LiveHub:
             self.counts["late_rows"] += entry.rows.num_rows
             self._note_overlap(self._lanes[entry.partition], entry)
         elif entry.kind == "note":
-            self._facts[entry.note] = (entry.number, entry.reason)
+            self._facts[entry.note] = (entry.complete, entry.reason)
         elif entry.kind == "gap":
             self._declare(entry, is_replayed)
         elif entry.kind == "rebase":
@@ -2386,14 +2392,15 @@ class LiveHub:
 
     def _note_loss(self, entry: _Entry, gap: events.Gap) -> None:
         """Has the next publication declare a gap."""
-        # A gap that goes on stays one fact.
+        # A gap that goes on stays one fact, if the table cannot have the new keys without it.
         for name, earlier in self._waiting_gaps(entry).items():
             kind = (earlier.reason, earlier.occurrence, earlier.to_key + 1)
-            if kind == (gap.reason, gap.occurrence, gap.from_key):
+            is_next = kind == (gap.reason, gap.occurrence, gap.from_key)
+            if is_next and entry.complete < gap.from_key:
                 gap = replace(earlier, to_key=gap.to_key)
                 self._facts[name] = (self._facts[name][0], gap.to_fact())
                 return
-        self._facts[gap.own_name] = (entry.number, gap.to_fact())
+        self._facts[gap.own_name] = (entry.complete, gap.to_fact())
 
     def _counted(self, entry: _Entry) -> list[_Entry]:
         """A new loss in parts, each with its occurrence, so that they are still the
@@ -2401,11 +2408,16 @@ class LiveHub:
         if entry.kind != "gap":
             return [entry]
         lane = self._lanes[entry.partition]
-        # What is published until the gap is safe is complete now.
-        entry = replace(entry, complete=max(lane.known_through, _least(lane.complete_through())))
-        return [
+        # What is published until the gap is safe is complete now. So is what may have been
+        # published without an answer.
+        complete = max(lane.known_through, _least(lane.complete_through()))
+        parts = [
             replace(entry, keys=(gap.from_key, gap.to_key), note=str(gap.occurrence))
             for gap in self._losses.count(self._gap(entry))
+        ]
+        return [
+            replace(e, complete=complete if e.keys[0] <= complete else events.BEFORE_ALL)
+            for e in parts
         ]
 
     def _gap(self, entry: _Entry) -> events.Gap:
@@ -2424,7 +2436,7 @@ class LiveHub:
     def _gaps_of(self, partition: str) -> dict[str, events.Gap]:
         """The same of all shards. The value says whose gap it is, since a name
         from an earlier release can stand for several."""
-        gaps = events.gaps_among({name: text for name, (_, text) in self._facts.items()})
+        gaps = events.gaps_among(_texts(self._facts))
         return {name: gap for name, gap in gaps.items() if gap.partition == partition}
 
     def _advance(self, lane: _Lane) -> None:
@@ -2452,6 +2464,7 @@ class LiveHub:
             return
         lane.floor = first
         lane.published = lane.pushed = first - 1
+        lane.is_empty = True
         for shard, began in firsts.items():
             if began > first:
                 entry = _Entry(
@@ -2651,7 +2664,7 @@ class LiveHub:
             entry.partition,
         )
         self.counts["conflicting_records"] += 1
-        self._facts[_conflict_fact(entry, name)] = (entry.number, source)
+        self._facts[_conflict_fact(entry, name)] = (events.BEFORE_ALL, source)
 
     @property
     def _identity(self) -> tuple[str, ...]:
@@ -2741,9 +2754,7 @@ class LiveHub:
         lane.held, lane.earlier, lane.unsure = deque(), [], []
         self._late = [entry for entry in self._late if not is_own(entry)]
         self._placed.pop(lane.partition, None)
-        texts = {name: text for name, (_, text) in self._facts.items()}
-        texts = _without_partition(texts, lane.partition, lane.known_through)
-        self._facts = {name: (self._facts[name][0], text) for name, text in texts.items()}
+        self._facts = _without_partition(self._facts, lane.partition)
         self._left_facts &= self._facts.keys()
         spans = [_span(entry) for entry in dropped]
         _log().warning(
@@ -2875,15 +2886,9 @@ class LiveHub:
 
     async def _commit(self, submission: _core.Submission) -> None:
         ends = {name: interval.as_closed()[1] for name, interval, _ in submission.parts}
-        for partition, end in ends.items():
-            self._lanes[partition].offered = end
         facts = self._facts_for(ends)
         try:
             version = await self._desk.publish_live(self._reports(), [submission], facts)
-        except FencedError:
-            for partition in ends:
-                self._lanes[partition].offered = None  # Nothing of it was published.
-            raise
         except ConflictingContentError:
             self.counts["conflicts"] += 1
             if not self._replayable or not await self._give_way(submission):
@@ -2893,7 +2898,7 @@ class LiveHub:
         self._drop_facts(facts)
         for partition, end in ends.items():
             lane = self._lanes[partition]
-            lane.published = max(end, _least(lane.published))
+            lane.published, lane.is_empty = max(end, _least(lane.published)), False
             self._trim(lane)
             self._log.add(events.Published(partition, lane.published, version))
         self.counts["publications"] += 1
@@ -2904,22 +2909,25 @@ class LiveHub:
         """Forgets what the table has now. The rest of a gap still waits."""
         gaps = events.gaps_among(published)
         for name, text in published.items():
-            if name in gaps and name in self._facts:
-                self._replace_gap(name, [gaps[name]])
+            if name in gaps:
+                # Somebody can have filled its first keys meanwhile, which changes the name.
+                names = [name] if name in self._facts else self._gaps_of(gaps[name].partition)
+                for each in names:
+                    self._replace_gap(each, [gaps[name]])
             elif name in self._facts and self._facts[name][1] == text:
                 del self._facts[name]
 
     def _replace_gap(self, name: str, known: Collection[events.Gap]) -> None:
         """Leaves only those parts of a gap waiting that are not known."""
-        number, text = self._facts[name]
+        complete, text = self._facts[name]
         [gap] = events.gaps_among({name: text}).values()
         left = gap.beyond(known)
         if left == [gap]:
             return
         del self._facts[name]
-        self._facts.update({part.own_name: (number, part.to_fact()) for part in left})
+        self._facts.update({part.own_name: (complete, part.to_fact()) for part in left})
         if name in self._left_facts:
-            self._left_facts |= {part.own_name for part in left}
+            self._left_facts = self._left_facts - {name} | {part.own_name for part in left}
 
     async def _forget_published(self) -> bool:
         """Takes gaps from the note that the table has now. Whether there are any."""
@@ -2941,7 +2949,8 @@ class LiveHub:
                 gap = events.Gap.from_fact(text)
                 lane, through = self._lanes.get(gap.partition), _LAST_KEY
                 if lane is not None and not self._is_short_of_room:
-                    through = max(lane.known_through, _least(ends.get(gap.partition)))
+                    through = events.BEFORE_ALL if lane.is_empty else lane.known_through
+                    through = max(through, _least(ends.get(gap.partition)))
                 if lane is not None and lane.lost is not None or gap.from_key > through:
                     continue
                 if gap.to_key > through:
@@ -3218,20 +3227,15 @@ class LiveHub:
         """How much room the facts take in the journal."""
         if self._journal is None:
             return 0
-        return sum(len(name) + len(text or "") for name, (_, text) in self._facts.items())
+        facts = _noted(self._facts)
+        texts = sum(len(name) + len(text or "") for name, text in facts["facts"].items())
+        return texts + sum(len(name) for name in facts["complete"])
 
     def _state(self) -> dict[str, Any]:
         return {
             "shards": {shard.name: asdict(shard.done) for shard in self._shards.values()},
             "lanes": {lane.partition: lane.published for lane in self._lanes.values()},
-            "known": {
-                lane.partition: max(
-                    (key for key in (lane.published, lane.offered) if key is not None),
-                    default=None,
-                )
-                for lane in self._lanes.values()
-            },
-            "facts": {name: value for name, (_, value) in self._facts.items()},
+            **_noted(self._facts),
             "applied": self._applied,
         }
 
@@ -3303,18 +3307,45 @@ class _Stop(NamedTuple):
 
 
 def _known_in(state: dict[str, Any]) -> dict[str, int | None]:
-    """How far the table may have been in each partition without the gaps that wait in a
-    state of the journal. An earlier release noted only what it had published for sure."""
+    """How far each partition was published. In a state of several captures the first of them
+    can have been less far, and ``lanes`` has none that somebody else took over."""
     return state.get("known", state["lanes"])
 
 
-def _without_partition(
-    facts: Mapping[str, str | None], partition: str, published: int
-) -> dict[str, str | None]:
-    """Facts without those of a partition, except for its gaps among published keys."""
-    own = {name for name, text in facts.items() if events.partitions_of({name: text}, [partition])}
-    kept = {name for name, gap in events.gaps_among(facts).items() if gap.from_key <= published}
-    return {name: text for name, text in facts.items() if name not in own - kept}
+def _texts(facts: _Waiting) -> dict[str, str | None]:
+    return {name: text for name, (_, text) in facts.items()}
+
+
+def _noted(facts: _Waiting) -> dict[str, Any]:
+    """The facts as a state of the journal has them."""
+    complete = {n: key for n, (key, _) in facts.items() if key > events.BEFORE_ALL}
+    return {"facts": _texts(facts), "complete": complete}
+
+
+def _facts_in(
+    state: dict[str, Any], known: Mapping[str, int | None]
+) -> dict[str, tuple[int, str | None]]:
+    """The facts in a state. An earlier release did not note how much the table can have of
+    a gap without it. That is what the whole partition had by then, which is in ``known``."""
+    facts, complete = state["facts"], state.get("complete")
+    if complete is None:
+        gaps = events.gaps_among(facts)
+        complete = {name: _least(known.get(gap.partition)) for name, gap in gaps.items()}
+    return {name: (complete.get(name, events.BEFORE_ALL), text) for name, text in facts.items()}
+
+
+def _without_partition(facts: _Waiting, partition: str) -> dict[str, tuple[int, str | None]]:
+    """Facts without those of a partition, except for its gaps as far as the table can have
+    their keys without them."""
+    found = {}
+    for name, (complete, text) in facts.items():
+        if events.partitions_of({name: text}, [partition]):
+            gap = events.gaps_among({name: text}).get(name)
+            if gap is None or gap.from_key > complete:
+                continue
+            text = replace(gap, to_key=min(gap.to_key, complete)).to_fact()
+        found[name] = complete, text
+    return found
 
 
 def _to_note(gaps: list[_Entry], stops: Iterable[_Stop] = ()) -> bytes:

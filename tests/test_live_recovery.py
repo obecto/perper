@@ -387,7 +387,7 @@ def without_news(records, state):
         meta = {name: value for name, value in entry.meta().items() if name != "complete"}
         entry.meta = lambda meta=meta: meta
         found.append((number, entry.encode()))
-    return found, {name: value for name, value in state.items() if name != "known"}
+    return found, {name: value for name, value in state.items() if name != "complete"}
 
 
 async def recovers(tmp_path, order, keys):
