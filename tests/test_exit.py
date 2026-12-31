@@ -28,12 +28,18 @@ def opened():
     from perper import Storage, StorageConfig
     return Storage(StorageConfig.local(sys.argv[1], cache_dir=sys.argv[1] + "/cache"))
 
-async def acquire(spec, name):
+def leased(spec):
+    from perper._core import WriterLease
+    return WriterLease.start(opened(), spec.logical_stream_id())
+
+def acquiring(spec, lease, name):
     import pyarrow as pa
-    from perper._core import Publisher, WriterLease
+    from perper._core import Publisher
     schema = pa.schema([pa.field("key", pa.int64(), nullable=False), ("x", pa.float64())])
-    lease = await WriterLease.start(opened(), spec.logical_stream_id())
-    return await Publisher.acquire(opened(), lease, spec, schema, coordinator_id=name)
+    return Publisher.acquire(opened(), lease, spec, schema, coordinator_id=name)
+
+async def acquire(spec, name):
+    return await acquiring(spec, await leased(spec), name)
 
 async def covered(spec, stage):
     from perper._core import History
@@ -78,7 +84,9 @@ def test_changes_under_way_are_completed(tmp_path, stage):
 async def main():
     from perper._core import Publisher
     if sys.argv[2] == "acquire":
-        work = [asyncio.ensure_future(acquire(spec, "a")) for spec in streams()]
+        leases = await asyncio.gather(*map(leased, streams()))
+        # All of them are under way when the first one is done.
+        work = [acquiring(spec, lease, "a") for spec, lease in zip(streams(), leases)]
         await asyncio.wait(work, return_when=asyncio.FIRST_COMPLETED)
     else:
         owners = await asyncio.gather(*(acquire(spec, "a") for spec in streams()))

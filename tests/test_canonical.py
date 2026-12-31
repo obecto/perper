@@ -816,8 +816,9 @@ def test_the_upload_of_a_file_ends_at_the_limit(tmp_path, step):
             limit = time.time() + 1
             object.__setattr__(hold, "until", limit)
             switching = asyncio.ensure_future(getattr(writer, step)("air", *places))
+            await until(lambda: server.waiting)
+            server.delays.clear()  # What the writer uploads after it has no limit.
             await until(lambda: server.delayed)
-            server.delays.clear()
             with pytest.raises(SpliceRefused, match="limit of the hold has passed"):
                 await switching
             assert time.time() < limit + 1

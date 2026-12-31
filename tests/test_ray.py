@@ -10,6 +10,8 @@ import itertools
 import json
 import os
 import signal
+import sys
+import textwrap
 import time
 
 import pandas as pd
@@ -397,16 +399,16 @@ def test_the_work_for_a_client_that_vanished_is_stopped(cluster, desk):
     """
 
     async def main():
-        client = asyncio.ensure_future(asyncio.to_thread(python, code, desk.directory, cluster))
-        await until(lambda: desk.of("range"), 40)
-        here = parts(desk, gated=True)
-        assert len((await here.status())["requests"]) == 1
-        for line in os.popen("ps -eo pid,args").read().splitlines():
-            process, _, command = line.strip().partition(" ")
-            if str(desk.directory) in command and "ensure_data" in command:
-                os.kill(int(process), signal.SIGKILL)
-        with pytest.raises(AssertionError):
-            await client
+        command = [sys.executable, "-c", textwrap.dedent(code), str(desk.directory), cluster]
+        env = {**os.environ, "PYTHONPATH": os.path.dirname(__file__)}
+        client = await asyncio.create_subprocess_exec(*command, env=env)
+        try:
+            await until(lambda: desk.of("range"), 40)
+            here = parts(desk, gated=True)
+            assert len((await here.status())["requests"]) == 1
+        finally:
+            client.kill()
+            assert await client.wait() == -signal.SIGKILL
         await until(lambda: desk.of("cancelled") == [(0, 9)], 10)
         assert (await here.status())["coordinator"]["expired_leases"] == 1
 

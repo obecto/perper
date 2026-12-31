@@ -43,6 +43,7 @@ from live_support import (
     shards,
     stored,
     until,
+    watch,
 )
 
 from perper import LocalBackend
@@ -365,7 +366,7 @@ async def capture(path, kind, journal, steps, moment, tell):
         current._publisher = watched = Watched(current._publisher, crash, tell, tell_version)
         hub = current._live  # Without any partition it is soon over.
         await hub._ready.wait()
-        return lease, watched, hub, asyncio.ensure_future(hub._closed.wait())
+        return lease, watched, hub, watch(hub), asyncio.ensure_future(hub._closed.wait())
 
     async def end():
         await dataset.stop_live(lease)
@@ -373,7 +374,7 @@ async def capture(path, kind, journal, steps, moment, tell):
         if hub._failure is not None and not isinstance(hub._failure, watched.ends_with):
             raise hub._failure
 
-    lease, watched, hub, is_over = await begin()
+    lease, watched, hub, is_idle, is_over = await begin()
     for number, (what, *step) in enumerate(steps):
         if is_over.done():
             break
@@ -395,7 +396,7 @@ async def capture(path, kind, journal, steps, moment, tell):
             await end()
             tell("is safe", number)
             tell("ends")
-            lease, watched, hub, is_over = await begin()
+            lease, watched, hub, is_idle, is_over = await begin()
             continue
         elif what in ("publish", "unanswered"):
             watched.answers, watched.makes_one = what == "publish", step == [True]
@@ -415,7 +416,7 @@ async def capture(path, kind, journal, steps, moment, tell):
                 wire.send(progress(*step), shard=shard)
             else:
                 wire.send(lambda context, keys=step: context.report_gap(*keys), shard=shard)
-            await until(lambda n=applied: hub._applied > n or is_over.done())
+            await until(lambda n=applied: hub._applied > n and is_idle() or is_over.done())
         if is_over.done():
             break
         tell("is safe", number)

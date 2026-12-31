@@ -263,14 +263,27 @@ def leave_no_room(hub):
     return refused
 
 
+def watch(hub):
+    """Returns whether the hub waits for its sources. Until then it is not done with what it
+    has taken, of which it can have applied a part."""
+    inbox, take, waiting = hub._inbox, hub._inbox.take, []
+
+    async def taken():
+        waiting.append(True)
+        found = await take()
+        waiting.clear()
+        return found
+
+    inbox.take = taken
+    return lambda: bool(waiting) and not inbox._entries
+
+
 @contextlib.contextmanager
 def outage(data):
     """Nothing can be stored below a directory, or read from it."""
-    away = data.with_name("away")
-    data.rename(away)
-    data.write_bytes(b"")
+    mode = data.stat().st_mode
+    data.chmod(0)  # At once, so that nobody makes the directory anew meanwhile.
     try:
         yield
     finally:
-        data.unlink()
-        away.rename(data)
+        data.chmod(mode)

@@ -1128,7 +1128,11 @@ def test_what_was_given_survives_a_crash(tmp_path):
 
 def journal_bytes(tmp_path):
     """Everything that the journal has on the disk."""
-    return sum(path.stat().st_size for path in (tmp_path / "journal").rglob("*") if path.is_file())
+    total = 0
+    for path in (tmp_path / "journal").rglob("*"):
+        with contextlib.suppress(FileNotFoundError):  # The journal has just removed it.
+            total += path.stat().st_size if path.is_file() else 0
+    return total
 
 
 def test_a_full_journal_is_a_gap_and_never_more_than_its_limit(tmp_path):
@@ -2006,7 +2010,6 @@ def test_a_late_row_that_does_not_fit_can_miss_the_history(tmp_path, journal, ba
 def test_a_late_row_that_does_not_fit_waits_for_the_storage(tmp_path):
     """Until it can be published, no more is taken. The end of the capture does not wait."""
     worker = WithHistory.with_wire(history={5: [row(5)[1]]})
-    data, away = tmp_path / "data", tmp_path / "away"
 
     async def main():
         dataset = live_dataset(tmp_path, worker, unpublished_bytes=16_000)
@@ -2014,26 +2017,20 @@ def test_a_late_row_that_does_not_fit_waits_for_the_storage(tmp_path):
         worker.wire.send(row(5), progress(50))
         hub = hub_of(dataset)
         await until(lambda: hub._lanes["default"].published == 50 and not hub._is_cycling)
-        data.rename(away)
-        data.write_bytes(b"")  # Nothing can be stored below it.
-        worker.wire.send(row(25, x="x" * 30_000), row(60), progress(70))
-        await until(lambda: hub.status()["late_rows_waiting"] == 1)
-        failed = hub.counts["publication_failures"]
-        await until(lambda: hub.counts["publication_failures"] >= failed + 2)
-        assert hub.status()["late_rows_waiting"] == 1 and listener.seqs == [5]
-        data.unlink()
-        away.rename(data)
+        with outage(tmp_path / "data"):
+            worker.wire.send(row(25, x="x" * 30_000), row(60), progress(70))
+            await until(lambda: hub.status()["late_rows_waiting"] == 1)
+            failed = hub.counts["publication_failures"]
+            await until(lambda: hub.counts["publication_failures"] >= failed + 2)
+            assert hub.status()["late_rows_waiting"] == 1 and listener.seqs == [5]
         await listener.until(lambda l: l.seqs[-1:] == [60])
         await until(lambda: hub._lanes["default"].published == 70 and not hub._is_cycling)
         assert [seq for _, seq, _ in await stored(dataset, 6, 70)] == [25, 60]
-        data.rename(away)
-        data.write_bytes(b"")
-        worker.wire.send(row(26, x="x" * 30_000))
-        await until(lambda: hub.status()["late_rows_waiting"] == 1)
-        async with asyncio.timeout(20):
-            await hub.close()
-        data.unlink()
-        away.rename(data)
+        with outage(tmp_path / "data"):
+            worker.wire.send(row(26, x="x" * 30_000))
+            await until(lambda: hub.status()["late_rows_waiting"] == 1)
+            async with asyncio.timeout(20):
+                await hub.close()
         await listener.subscription.close()
         with contextlib.suppress(Exception):
             await listener.task
@@ -2371,7 +2368,9 @@ def test_a_late_row_is_told_to_who_reads_the_table_meanwhile(tmp_path):
         dataset = live_dataset(tmp_path, worker, check_interval=3600)
         listener = await listen(dataset, 5)
         worker.wire.send(row(5), progress(50))
-        await until(lambda: published_through(dataset, 50))
+        # The table has the keys a little before the hub knows it. Whoever comes in between
+        # reads them in two parts, and gets the late row as a row of the second one.
+        await until(lambda: hub_of(dataset)._lanes["default"].published == 50)
         async with asyncio.timeout(20), await dataset.subscribe(5) as reader:
             events = aiter(reader)
             assert (await anext(events)).rows[0][0] == 5
@@ -3603,8 +3602,7 @@ def test_a_crash_without_any_room_loses_and_adds_nothing(tmp_path, number):
     the note has as they are. If there are too many, it waits."""
     keys = [10, 13, 16, 19, 22, 25] if number == 6 else far_keys(number)
     crash(SATURATED, tmp_path, *keys)
-    (tmp_path / "data").unlink()
-    (tmp_path / "away").rename(tmp_path / "data")
+    (tmp_path / "data").chmod(0o700)
     told = ast.literal_eval((tmp_path / "told").read_text())
     if number == 6:
         lost = [(10, 10, "overflow", 1), *((key, key, "overflow", 0) for key in keys[1:])]
@@ -4046,11 +4044,10 @@ async def main():
     [current] = dataset._backend._runs.values()
     hub = current._live
     await until(lambda: hub._lanes["default"].published == 50 and not hub._is_cycling)
-    (directory / "data").rename(directory / "away")
-    (directory / "data").write_bytes(b"")
-    worker.wire.send(row(25, x="x" * 30_000))
-    await until(lambda: hub.counts["publication_failures"])
-    os._exit(7)
+    with outage(directory / "data"):
+        worker.wire.send(row(25, x="x" * 30_000))
+        await until(lambda: hub.counts["publication_failures"])
+        os._exit(7)
 
 asyncio.run(main())
 """
@@ -4059,8 +4056,7 @@ asyncio.run(main())
 def test_a_late_row_outlives_a_crash_without_the_storage(tmp_path):
     """The journal knows of it before the wait for the storage begins."""
     crash(CRASH_WITHOUT_STORAGE, tmp_path)
-    (tmp_path / "data").unlink()
-    (tmp_path / "away").rename(tmp_path / "data")
+    (tmp_path / "data").chmod(0o700)
     history = {5: [row(5)[1]], 25: [row(25, x="x" * 30_000)[1]]}
     worker = WithHistory.with_wire(history=history)
 

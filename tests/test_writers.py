@@ -358,13 +358,24 @@ def test_a_canonical_writer_that_cannot_read_its_state_has_ended(tmp_path):
 
 def test_a_canonical_writer_whose_opening_is_cancelled_has_ended(tmp_path):
     async def scenario(captures, dataset):
-        writer = captures.writer()
+        writer, is_loading, goes_on = captures.writer(), asyncio.Event(), asyncio.Event()
+        load = writer._load
+
+        async def load_later():
+            is_loading.set()
+            await goes_on.wait()
+            await load()
+
+        writer._load = load_later
         opening = asyncio.ensure_future(writer.open())
-        await until(lambda: writers(tmp_path, dataset))
+        await is_loading.wait()
+        assert writers(tmp_path, dataset)
         opening.cancel()
+        goes_on.set()  # What it has begun is completed first.
         with pytest.raises(asyncio.CancelledError) as failure:
             await opening
         assert not writers(tmp_path, dataset), failure
+        del writer._load
         async with writer:
             await writer.advance()
         assert [what for _, what, _ in await captures.read()] == ["a"]
