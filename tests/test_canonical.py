@@ -25,7 +25,13 @@ from s3_server import S3Server
 from support import run
 
 from perper import Storage, StorageConfig, VirtualDataset, _core
-from perper.errors import ConfigurationError, DeadlinePassedError, FencedError, StorageError
+from perper.errors import (
+    ConfigurationError,
+    DeadlinePassedError,
+    FactChangedError,
+    FencedError,
+    StorageError,
+)
 from perper.live import Gap, Invalidated, SplicePending
 from perper.live.canonical import Canonical, CanonicalWriter, Channel, Cursor
 from perper.live.splice import SpliceConflict, SpliceRefused, find_cuts, lacking
@@ -1877,5 +1883,32 @@ def test_who_has_lost_the_role_appends_nothing(tmp_path):
                 assert (caught.value.role, caught.value.epoch) == ("canonical", 1)
             assert (await writer._publisher.refresh()).version == before
             assert [what for _, what, _ in await c.read()] == list("ab")
+
+    with_captures(tmp_path, scenario)
+
+
+def test_a_writer_does_not_go_on_from_a_state_that_was_changed(tmp_path):
+    """Not even if it still has the role. It takes what is stored and goes on from there."""
+
+    async def scenario(c):
+        for name in ("old", "new"):
+            await c.receive(name, (100, "a"), (110, "b"), through=115)
+        async with c.writer() as writer:
+            await writer.advance()
+            name = "canonical/state/air"
+            stored = (await writer._publisher.snapshot()).facts[name]
+            changed = json.dumps({**json.loads(stored), "least": 7})
+            await put(writer._publisher, {name: changed})
+            for name_of in ("old", "new"):
+                await c.receive(name_of, (120, "c"), through=135)
+            with pytest.raises(FactChangedError) as caught:
+                await writer.advance()
+            assert (caught.value.name, caught.value.expected) == (name, stored)
+            assert caught.value.found == changed
+            assert (await writer._publisher.refresh()).facts["role/canonical"]
+            assert [what for _, what, _ in await c.read()] == list("ab")
+            assert writer._states["air"].to_fact() == changed
+            await writer.advance()
+            assert [what for _, what, _ in await c.read()] == list("abc")
 
     with_captures(tmp_path, scenario)

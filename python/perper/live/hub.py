@@ -329,8 +329,8 @@ class _Shard:
     given: int | None = None
     #: The same with all that waits in the inbox.
     heard: _Heard | None = None
-    #: The partitions that others had for a while. The marks from before say nothing of
-    #: them, until a gap is declared from the last published key on.
+    #: The partitions that others had for a while. What came for them before was dropped,
+    #: so the marks say nothing of them until that is declared as a gap.
     unsure: set[str] = field(default_factory=set)
 
     @property
@@ -1471,8 +1471,7 @@ class LiveHub:
         for content in found:
             state, entries = self._what_counts(content)
             before = {name: _Marks(**marks) for name, marks in state["shards"].items()}
-            owed = [entry for entry in _from_note(content.note) if entry.kind == "owed"]
-            parts.append((state, before, entries, owed))
+            parts.append((state, before, entries, _owed_in(content.note)))
 
         firsts: dict[str, int] = {}
         for _, before, entries, _ in parts:
@@ -1609,7 +1608,7 @@ class LiveHub:
                 if stop.is_unsure:
                     self._shards[stop.shard].unsure.add(stop.partition)
         noted = _from_note(recovered.note)
-        self._owed = [entry for entry in noted if entry.kind == "owed"]
+        self._owed = _owed_in(recovered.note)
         self._noted = [entry for entry in noted if entry.kind != "owed"]
         for partition, *keys in rest.spans:
             shard = self._lanes[partition].shards[0]
@@ -1801,6 +1800,7 @@ class LiveHub:
     # The pump
 
     async def _pump(self) -> None:
+        await self._declare_dropped()
         while True:
             taken = await self._inbox.take()
             is_last = taken[-1] is None
@@ -1825,6 +1825,26 @@ class LiveHub:
             self._wake.set()
             if is_last:
                 return
+
+    async def _declare_dropped(self) -> None:
+        """Declares what was dropped of the partitions that others had for a while, before
+        any of these keys count as complete. It does not depend on what the source says
+        now. From then on such a partition is like the others of its shards. After a crash
+        before the note knows this, it is the same gap once more."""
+        for shard in self._shards.values():
+            for partition in sorted(shard.unsure):
+                lane, marks = self._lanes[partition], shard.marks
+                # The last key is open if it is not complete, as in every partition.
+                through = max(_least(marks.closed), _least(marks.highest) - 1)
+                keys = lane.known_through + 1, through
+                gap = _Entry("gap", shard.name, marks, partition, keys=keys, reason="restart")
+                if lane.lost is None and keys[0] <= through and not await self._accept([gap]):
+                    await self._overflow(gap)
+                if lane.lost is None:
+                    shard.unsure.remove(partition)
+                    self._are_stops_noted = False
+                    self._advance(lane)
+        await self._note_stops()
 
     def _needs_history(self, entry: _Entry) -> bool:
         """Whether the history may be published without these rows."""
@@ -1894,8 +1914,6 @@ class LiveHub:
                 if highest > _least(shard.marks.closed):
                     # A break may have cost others with the last key.
                     entries += self._resume(shard, highest)
-                elif shard.unsure:
-                    entries += self._resume(shard, shard.marks.closed + 1)
                 self._close(shard, highest)
             shard.marks = replace(shard.marks, ended=True)
             add("close")
@@ -1979,24 +1997,15 @@ class LiveHub:
         for partition in shard.spec.partitions:
             if self._lanes[partition].lost is not None:
                 continue
-            if partition in shard.unsure:
-                first_key = self._lanes[partition].published + 1
-                keys = first_key, max(first_key, key - 1)
-                entries.append(
-                    _Entry("gap", shard.name, marks, partition, keys=keys, reason="restart")
-                )
-                continue
-            covered = self._lanes[partition].covered
-            complete = max(_least(marks.closed), _least(covered))
+            complete = max(_least(marks.closed), self._lanes[partition].known_through)
             if marks.highest is not None and marks.highest > complete:
                 # Others with the last key may be missing as well.
                 from_key, reason = marks.highest, "reconnect"
                 to_key = max(from_key, key - 1)
             else:
-                known = [mark for mark in (marks.closed, covered) if mark is not None]
-                if not known:
+                if complete == events.BEFORE_ALL:
                     continue
-                from_key, to_key = max(known) + 1, key - 1
+                from_key, to_key = complete + 1, key - 1
                 reason = "reconnect" if marks.closed is not None else "restart"
             if from_key <= to_key:
                 entries.append(
@@ -2215,10 +2224,12 @@ class LiveHub:
         self, add: Collection[_Entry] = (), drop: Collection[_Entry] = ()
     ) -> None:
         """Notes for which keys late rows may not be published. If this fails, only
-        the end of the process loses it, so the capture goes on."""
+        the end of the process loses it, so the capture goes on. For a partition that
+        somebody else has now nothing is added."""
         async with self._writing:
             kept = [entry for entry in self._owed if not any(entry is gone for gone in drop)]
-            self._owed = [*kept, *add]
+            added = [entry for entry in add if self._lanes[entry.partition].lost is None]
+            self._owed = [*kept, *added]
         if self._journal is not None:
             await self._note_owed()
         # Only now, because until then nothing else has it.
@@ -2266,9 +2277,6 @@ class LiveHub:
         elif entry.kind == "note":
             self._facts[entry.note] = (entry.number, entry.reason)
         elif entry.kind == "gap":
-            if entry.reason == "restart" and entry.partition in shard.unsure:
-                shard.unsure.remove(entry.partition)
-                self._are_stops_noted = False
             self._declare(entry, is_replayed)
         elif entry.kind == "rebase":
             for partition in shard.spec.partitions:
@@ -2641,7 +2649,9 @@ class LiveHub:
                 shard.unsure.add(lane.partition)
         async with self._writing:
             lane.begun, self._are_stops_noted = _NEVER, False
-        # Before anything is dropped. Until then the next capture finds it in the journal.
+            self._owed = [entry for entry in self._owed if not is_own(entry)]
+        # In one step with the keys to read again, whose rows are dropped too, and before
+        # any are. Until then the next capture finds all of it in the journal.
         await self._note_stops()
         dropped = [*lane.held, *lane.earlier, *lane.unsure, *filter(is_own, self._late)]
         lane.held, lane.earlier, lane.unsure = deque(), [], []
@@ -3213,6 +3223,14 @@ def _from_note(note: bytes) -> list[_Entry]:
                 gap = _Entry("gap", shard, _Marks(*marks), partition, keys=(first, end))
                 entries.append(replace(gap, reason=reason, note=name, number=number))
     return entries
+
+
+def _owed_in(note: bytes) -> list[_Entry]:
+    """The keys to read again, without those of partitions that somebody else has taken
+    over since: their rows were dropped."""
+    lost = {stop.partition for stop in _stops_in(note) if stop.begun == _NEVER}
+    owed = [entry for entry in _from_note(note) if entry.kind == "owed"]
+    return [entry for entry in owed if entry.partition not in lost]
 
 
 def _joined(owed: list[_Entry]) -> list[_Entry]:
