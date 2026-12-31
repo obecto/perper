@@ -1,0 +1,28 @@
+[build-system]
+requires = ["maturin>=1.9.2,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "perper"
+version = "2.0.0a1"
+description = "Define a key-ordered data stream once and read, combine, cache and share it."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["pyarrow", "pandas", "pyyaml"]
+
+[project.urls]
+Repository = "https://github.com/obecto/perper"
+
+[project.optional-dependencies]
+ray = ["ray[default]>=2.3.0"]
+
+[tool.maturin]
+manifest-path = "crates/perper-pyo3/Cargo.toml"
+python-source = "python"
+module-name = "perper._core"
+features = ["extension-module"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

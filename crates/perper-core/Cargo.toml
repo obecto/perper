@@ -1,0 +1,21 @@
+[package]
+name = "perper-core"
+description = "Pure-Rust core of Perper: identity, interval algebra, graph planning, operator contracts, coordinator state machine and embedded execution."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# The only dependency: SHA-256 for stable identifiers. No Python, Ray, Arrow,
+# Parquet, Delta, async runtime or network crates may ever be added here.
+sha2 = { version = "0.11", default-features = false }
+
+[[bench]]
+name = "embedded_latency"
+harness = false
