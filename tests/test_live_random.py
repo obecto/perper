@@ -1,5 +1,17 @@
 """Random captures of the same source, one after the other, that lose partitions to each
-other and crash. Whatever happens, what is missing is declared, and nothing else is."""
+other and crash. Whatever happens, these rules hold for the gaps in the table:
+
+1. No version has a gap for keys after those that it covers. Somebody else can still
+   publish them with their records.
+2. What a source reports as lost for keys that were published by then stays declared,
+   whoever has published them.
+3. Any other key that somebody has published with all of its records has no gap.
+4. A record that was captured, or whose key is covered, is there or is in a gap. It is
+   there once if it has an identity, and otherwise not more often than it was given.
+
+They are checked with what the source has and says, what each capture has published, and the
+table. What a capture knows of itself does not count.
+"""
 
 import asyncio
 import json
@@ -9,7 +21,8 @@ import shutil
 import subprocess
 import sys
 import traceback
-from collections import defaultdict
+from collections import Counter, defaultdict
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -39,6 +52,51 @@ LAYOUTS = (
 )
 #: The records of the shard with the index 1 begin here in the column ``seq``.
 APART = 1_000_000
+#: There is never room for a record of the size of the journal.
+ROOM = 1 << 18
+#: Plans that were random once, without what they do not need. Few others find the same.
+FOUND = {
+    # Late records before the first key of the table are left out, and one more of them is
+    # in the journal when the process ends.
+    "left out before the table": (
+        ({"a": ["x", "y"]}, ()),
+        {"a": {"x": [11, 43, 69], "y": [35, 72]}},
+        [
+            ("own", [("row", "a", "x", 69), ("row", "a", "y", 72), ("lose", "y")], None),
+            (
+                "other",
+                [
+                    ("row", "a", "x", 11),
+                    ("progress", "a", 11),
+                    ("row", "a", "y", 35),
+                    ("row", "a", "x", 43),
+                ],
+                None,
+            ),
+            ("other", [("progress", "a", 54)], None),
+        ],
+    ),
+    "a hole after what was left out": (
+        ({"a": ["x", "y"], "b": ["x"]}, ()),
+        {"a": {"x": [8, 9], "y": [17]}, "b": {"x": []}},
+        [
+            ("own", [("progress", "a", 62)], None),
+            ("other", [("row", "a", "x", 8), ("row", "a", "x", 9), ("row", "a", "y", 17)], None),
+            ("other", [("progress", "b", 29)], None),
+            ("own", [("progress", "b", 71)], None),
+        ],
+    ),
+    # It did not say what it lacks before its first key, because there was no table yet.
+    "begun before the table": (
+        ({"a": ["x", "y"]}, ()),
+        {"a": {"x": [], "y": [6, 15]}},
+        [
+            ("own", [("row", "a", "y", 15)], None),
+            ("other", [("progress", "a", 4)], None),
+            ("own", [("progress", "a", 29)], None),
+        ],
+    ),
+}
 
 
 def make_plan(seed):
@@ -46,7 +104,7 @@ def make_plan(seed):
     take turns. Every connection begins somewhere behind the one before it with the same
     journal, and goes on without leaving anything out."""
     chance = random.Random(seed)
-    layout = chance.choice(LAYOUTS)
+    layout, identity = chance.choice(LAYOUTS), chance.choice([(), ("seq",)])
     source = {
         shard: {p: [k for k in range(1, 1000) if chance.random() < 0.12] for p in partitions}
         for shard, partitions in layout.items()
@@ -57,8 +115,10 @@ def make_plan(seed):
     def advance(journal, shard, to, is_closing):
         found = sorted((k, p) for p, keys in source[shard].items() for k in keys)
         steps = [("row", shard, p, k) for k, p in found if at[journal][shard] < k <= to]
+        if to > at[journal][shard] and (is_closing or not steps):
+            steps.append(("progress", shard, to))
         at[journal][shard] = to
-        return [*steps, ("progress", shard, to)] if is_closing or not steps else steps
+        return steps
 
     for number in range(chance.randint(2, 5)):
         journal = "own" if number == 0 or chance.random() < 0.6 else "other"
@@ -70,11 +130,17 @@ def make_plan(seed):
             if what < 0.55:
                 to = at[journal][shard] + chance.randint(1, 25)
                 steps += advance(journal, shard, to, chance.random() < 0.6)
-            elif what < 0.6:
+            elif what < 0.65:
                 first = at[journal][shard] + 1
                 at[journal][shard] += chance.randint(1, 8)
                 steps.append(("gap", shard, first, at[journal][shard]))
-            elif what < 0.8:
+            elif what < 0.7:
+                found = [(k, p) for p, keys in source[shard].items() for k in keys]
+                key, partition = min(each for each in found if each[0] > at[journal][shard])
+                steps += advance(journal, shard, key - 1, True)
+                steps.append(("large", shard, partition, key))
+                at[journal][shard] = key
+            elif what < 0.85:
                 steps.append(("lose", chance.choice(["x", *layout["a"]])))
             else:
                 steps.append(("publish",))
@@ -87,7 +153,7 @@ def make_plan(seed):
         end = max(at[journal].values()) + chance.randint(1, 20)
         steps = [step for shard in layout for step in advance(journal, shard, end, True)]
         captures.append((journal, [*steps, ("publish",)], None))
-    return layout, source, captures
+    return (layout, identity), source, captures
 
 
 class Crash:
@@ -104,10 +170,11 @@ class Crash:
 
 
 class Watched:
-    """A publisher that somebody can come before, or a crash."""
+    """A publisher that somebody can come before, or a crash. It tells what each version
+    has."""
 
-    def __init__(self, publisher, crash):
-        self._publisher, self._crash = publisher, crash
+    def __init__(self, publisher, crash, tell_version):
+        self._publisher, self._crash, self._tell_version = publisher, crash, tell_version
         self.competitors = []
 
     def __getattr__(self, name):
@@ -121,6 +188,8 @@ class Watched:
                     await self.competitors.pop(0)(self._publisher)
             self._crash()
             result = await found(*args, **options)
+            if name != "claim":
+                await self._tell_version()
             self._crash()
             return result
 
@@ -138,9 +207,12 @@ def crash_in_journal(crash):
         setattr(Journal, name, stopped)
 
 
-def open_dataset(path, layout, journal):
-    worker = LiveOnly.with_wire(live_shards=shards(**layout))
-    config = LiveConfig(str(path / journal), linger=0.05, retry_delay=0.05)
+def open_dataset(path, kind, journal):
+    layout, identity = kind
+    worker = LiveOnly.with_wire(live_shards=shards(**layout), identity=identity)
+    config = LiveConfig(
+        str(path / journal), linger=0.05, retry_delay=0.05, unpublished_bytes=ROOM
+    )
     backend = LocalBackend(live=config)
     return worker.wire, live_dataset(path, worker, backend=backend, latency=3600)
 
@@ -153,23 +225,24 @@ async def take_over(publisher, partition):
     await publisher.publish([], {name: json.dumps(held)}, expected={name: snapshot.facts[name]})
 
 
-async def capture(path, layout, journal, steps, moment, tell):
-    """One process. It tells what is certain: how far each shard is after every step, and
-    who has lost a partition."""
-    wire, dataset = open_dataset(path, layout, journal)
-    tell("covered", {p: await covered(dataset, p) for p in layout["a"]})
-    tell("gaps", await declared(dataset))
+async def capture(path, kind, journal, steps, moment, tell):
+    """One process. It tells what each version has, when a step begins and when it is safe,
+    and who has lost a partition."""
+    wire, dataset = open_dataset(path, kind, journal)
+    tell_version = partial(tell_what_is_there, dataset, kind[0]["a"], tell)
+    await tell_version()
     crash = Crash(moment)
     crash_in_journal(crash)
     lease = await dataset.start_live()
     [current] = dataset._backend._runs.values()
-    current._publisher = watched = Watched(current._publisher, crash)
+    current._publisher = watched = Watched(current._publisher, crash, tell_version)
     hub = current._live
     is_over = asyncio.ensure_future(hub._closed.wait())
     await hub._ready.wait()
 
-    for number, (kind, *step) in enumerate(steps):
-        if kind == "lose":
+    for number, (what, *step) in enumerate(steps):
+        tell("begins", number)
+        if what == "lose":
 
             async def lose(publisher, partition=step[0]):
                 await take_over(publisher, partition)
@@ -177,26 +250,25 @@ async def capture(path, layout, journal, steps, moment, tell):
 
             if hub._lanes[step[0]].lost is None:
                 watched.competitors.append(lose)
-        elif kind == "publish":
+        elif what == "publish":
             doing = asyncio.ensure_future(hub._publish_now())
             await asyncio.wait([doing, is_over], return_when=asyncio.FIRST_COMPLETED)
             doing.cancel()
         else:
             shard, *step = step
             applied = hub._applied
-            if kind == "row":
+            if what in ("row", "large"):
                 partition, key = step
-                seq = key + APART * (shard == "b")
-                wire.send(LiveRows(partition, row(key, seq)), shard=shard)
-            elif kind == "progress":
+                seq, x = key + APART * (shard == "b"), "x" * ROOM * (what == "large")
+                wire.send(LiveRows(partition, row(key, seq, x=x)), shard=shard)
+            elif what == "progress":
                 wire.send(progress(*step), shard=shard)
             else:
                 wire.send(lambda context, keys=step: context.report_gap(*keys), shard=shard)
             await until(lambda n=applied: hub._applied > n or is_over.done())
         if is_over.done():
             break
-        lost = [p for p, lane in hub._lanes.items() if lane.lost is not None]
-        tell("done", number, {name: s.done.closed for name, s in hub._shards.items()}, lost)
+        tell("is safe", number)
     if moment == 0:
         os._exit(7)
     await dataset.stop_live(lease)
@@ -206,21 +278,21 @@ async def capture(path, layout, journal, steps, moment, tell):
     await dataset.close()
 
 
-async def declared(dataset):
+async def tell_what_is_there(dataset, partitions, tell):
+    parts = {partition: await covered(dataset, partition) for partition in partitions}
     gaps = await dataset.declared_gaps()
-    return [(gap.partition, gap.shard, gap.from_key, gap.to_key) for gap in gaps]
+    tell("version", parts, [(g.partition, g.shard, g.from_key, g.to_key) for g in gaps])
 
 
-async def look(path, layout, tell):
-    _, dataset = open_dataset(path, layout, "own")
-    found = {}
-    for partition in layout["a"]:
+async def look(path, kind, tell):
+    _, dataset = open_dataset(path, kind, "own")
+    await tell_what_is_there(dataset, kind[0]["a"], tell)
+    rows = {}
+    for partition in kind[0]["a"]:
         parts = await covered(dataset, partition)
-        rows = [r for part in parts for r in await stored(dataset, *part, [partition])]
-        found[partition] = parts, [seq for _, seq, _ in rows]
-    tell("covered", {partition: parts for partition, (parts, _) in found.items()})
-    tell("stored", {partition: rows for partition, (_, rows) in found.items()})
-    tell("gaps", await declared(dataset))
+        found = [r for part in parts for r in await stored(dataset, *part, [partition])]
+        rows[partition] = [seq for _, seq, _ in found]
+    tell("stored", rows)
     await dataset.close()
 
 
@@ -251,108 +323,147 @@ def keys_in(parts):
     return {key for low, high in parts for key in range(low, high + 1)}
 
 
-def run_plan(path, layout, source, captures):
-    """Returns what is wrong in the end."""
-    pairs = [(shard, p) for shard, partitions in layout.items() for p in partitions]
-    # What each journal has of the source: the keys that were captured without a break,
-    # and the records that were taken. Whoever loses a partition loses what is not
-    # published of it.
-    seen = {journal: defaultdict(set) for journal in ("own", "other")}
-    taken = {journal: defaultdict(set) for journal in ("own", "other")}
-    # The same of what is published. A gap can be told apart from its keys: for published
-    # ones a source can still say that it has not given their records, and the table can
-    # have a gap before somebody else gets its keys.
-    known, kept, said = defaultdict(set), defaultdict(set), defaultdict(set)
-    before, lost = {p: set() for p in layout["a"]}, set()
+class Account:
+    """What is certain of a shard in a partition, without asking the captures."""
 
-    for index, (journal, steps, moment) in enumerate([*captures, (None, [], None)]):
-        if journal is None:
-            told = in_process(path, look, layout)
+    def __init__(self):
+        # By journal the keys that were captured without a break, and the records. Whoever
+        # loses the partition loses what is not published of them.
+        self.seen, self.taken = defaultdict(set), defaultdict(set)
+        #: The same of what is published.
+        self.known, self.kept = set(), set()
+        # The published keys that the source has called lost, and those of which a capture
+        # may have heard it right before a crash.
+        self.reported, self.maybe_reported = set(), set()
+        self.given = Counter()
+
+    def publish(self, journal, keys):
+        self.known |= keys & self.seen[journal]
+        self.kept |= keys & self.taken[journal]
+
+
+class Connection:
+    """How far a shard is in one capture."""
+
+    def __init__(self):
+        self.first = self.closed = None
+        #: By partition what it says that it has lost, or for which there was no room.
+        self.left_out = defaultdict(set)
+
+    def take(self, accounts, journal, there, is_safe, kind, *step):
+        """``accounts`` and the keys in the table are those of its partitions."""
+        if kind == "gap":
+            keys = {*range(step[0], step[1] + 1)}
+            for partition, account in accounts.items():
+                late = {key for key in keys if key <= max(there[partition], default=0)}
+                account.maybe_reported |= late
+                account.reported |= late if is_safe else set()
+                self.left_out[partition] |= keys
+            through = step[1]
+        elif kind == "progress":
+            [through] = step
+            self.first = self.first or through + 1
         else:
-            told = in_process(path, capture, layout, journal, steps, moment)
-        now = {partition: keys_in(parts) for partition, parts in told[0][1].items()}
-        for shard, partition in pairs if index else ():
-            pair, last = (shard, partition), captures[index - 1][0]
-            new = now[partition] - before[partition]
-            known[pair] |= new & seen[last][pair]
-            kept[pair] |= new & taken[last][pair]
-            if partition in lost:
-                seen[last][pair].clear()
-                taken[last][pair].clear()
-        if journal is None:
-            break
-        before, lost, begun, reported = now, set(), {}, defaultdict(set)
-        for partition, shard, first, last in told[1][1]:
-            said[shard, partition] |= {*range(first, last + 1)} - now[partition]
-        for kind, *what in told[2:]:
-            if kind == "lost":
-                lost.add(what[0])
-                continue
-            number, closed, gone = what
-            step, shard, *keys = steps[number] if len(steps[number]) > 2 else (None, None)
-            if step == "row":
-                partition, key = keys
-                if key <= max(before[partition], default=0):
-                    continue  # It is a late one, with which no connection begins.
-                begun.setdefault(shard, key)
-                if partition not in lost:
-                    taken[journal][shard, partition].add(key)
-            elif step == "progress":
-                begun.setdefault(shard, keys[0] + 1)
-            elif step == "gap":  # It says nothing of the keys around it.
-                gap = {*range(keys[0], keys[1] + 1)}
-                reported[shard] |= gap
-                for partition in layout[shard]:
-                    late = {key for key in gap if key <= max(before[partition], default=0)}
-                    said[shard, partition] |= late
-            for pair in pairs:
-                if pair[0] in begun and pair[1] not in {*lost, *gone}:
-                    keys = {*range(begun[pair[0]], (closed[pair[0]] or 0) + 1)}
-                    seen[journal][pair] |= keys - reported[pair[0]]
+            partition, key = step
+            if key <= max(there[partition], default=0):
+                if kind == "large" and partition in accounts:
+                    accounts[partition].maybe_reported.add(key)
+                return  # It is a late one, which completes nothing.
+            through = key - 1
+            self.first = self.first or key
+            if kind == "large":
+                self.left_out[partition].add(key)
+            elif is_safe and partition in accounts:
+                accounts[partition].taken[journal].add(key)
+        self.closed = max(through, self.closed or 0)
+        if is_safe and self.first:
+            for partition, account in accounts.items():
+                keys = {*range(self.first, self.closed + 1)}
+                account.seen[journal] |= keys - self.left_out[partition]
 
-    rows = {p: {*found} for p, found in told[1][1].items()}
-    declared = defaultdict(set)
-    for partition, shard, first, last in told[2][1]:
-        declared[shard, partition] |= {*range(first, last + 1)}
-    wrong, given = [], [kept, *taken.values()]
-    for shard, partition in pairs:
-        pair, apart = (shard, partition), APART * (shard == "b")
-        there = {seq - apart for seq in rows[partition] if (seq > APART) == bool(apart)}
-        absent = {*source[shard][partition]} - there - declared[pair]
-        for what, keys in (
-            ("missing in silence", absent & now[partition]),
-            ("taken and left out", absent & set().union(*(each[pair] for each in given))),
-            ("declared, but not missing", declared[pair] & known[pair] - said[pair]),
-            ("declared, but not covered", declared[pair] - now[partition] - said[pair]),
+
+def run_plan(path, kind, source, captures):
+    """Returns what is wrong."""
+    layout, identity = kind
+    accounts = {shard: {p: Account() for p in found} for shard, found in layout.items()}
+    pairs = [(s, p, account) for s, found in accounts.items() for p, account in found.items()]
+    there, early, before = {p: set() for p in layout["a"]}, {}, None
+    for journal, steps, moment in [*captures, (None, [], None)]:
+        if journal is None:
+            told = in_process(path, look, kind)
+        else:
+            told = in_process(path, capture, kind, journal, steps, moment)
+        connections, lost = defaultdict(Connection), set()
+        for event, *what in told:
+            if event == "lost":
+                lost.add(what[0])
+            elif event == "version":
+                now = {partition: keys_in(parts) for partition, parts in what[0].items()}
+                for _, partition, account in pairs:
+                    account.publish(before, now[partition] - there[partition])
+                there, before, declared = now, journal, defaultdict(set)
+                for partition, shard, low, high in what[1]:
+                    declared[shard, partition] |= {*range(low, high + 1)}
+                    if high > max(there[partition], default=0):
+                        early[f"{shard}/{partition}: too early: {[low, high]}"] = None
+            elif event in ("begins", "is safe") and len(steps[what[0]]) > 2:
+                step, shard, *rest = steps[what[0]]
+                if step in ("row", "large") and event == "begins":
+                    partition, key = rest  # A capture may not know yet that it has lost it.
+                    accounts[shard][partition].given[key] += 1
+                own = {p: account for p, account in accounts[shard].items() if p not in lost}
+                connections[shard].take(own, journal, there, event == "is safe", step, *rest)
+        for _, partition, account in pairs:
+            if partition in lost:
+                account.seen[journal].clear()
+                account.taken[journal].clear()
+
+    [_, (_, stored_rows)], wrong = told, [*early]
+    for shard, partition, account in pairs:
+        apart, gaps = APART * (shard == "b"), declared[shard, partition]
+        found = [seq - apart for seq in stored_rows[partition] if (seq > APART) == bool(apart)]
+        absent = {*source[shard][partition]} - {*found} - gaps
+        most = {key: 1 if identity else account.given[key] for key in found}
+        for name, keys in (
+            ("missing in silence", absent & there[partition]),
+            ("taken and left out", absent & account.kept.union(*account.taken.values())),
+            ("there too often", {key for key in found if found.count(key) > most[key]}),
+            ("reported, but not declared", account.reported - gaps),
+            ("declared, but not missing", gaps & account.known - account.maybe_reported),
         ):
             if keys:
-                wrong.append(f"{shard}/{partition}: {what}: {sorted(keys)}")
+                wrong.append(f"{shard}/{partition}: {name}: {sorted(keys)}")
     return wrong
 
 
-def main(path, first, count):
-    for seed in range(int(first), int(first) + int(count)):
-        place = Path(path) / str(seed)
+def main(path, first, count=1):
+    """Runs a plan that is known by its name, or random ones."""
+    if first in FOUND:
+        plans = {first: FOUND[first]}
+    else:
+        plans = {seed: make_plan(seed) for seed in range(int(first), int(first) + int(count))}
+    for name, (kind, source, captures) in plans.items():
+        place = Path(path) / str(name)
         place.mkdir()
-        layout, source, captures = make_plan(seed)
         try:
-            wrong = run_plan(place, layout, source, captures)
+            wrong = run_plan(place, kind, source, captures)
         except RuntimeError as error:
             wrong = [str(error)]
         if wrong:
-            print(f"seed {seed}: {layout}")
+            print(f"plan {name}: {kind}")
             for journal, steps, moment in captures:
                 print(f"  {journal} until {moment}: {steps}")
             print(*(f"  {each}" for each in wrong), sep="\n", flush=True)
         shutil.rmtree(place)
 
 
-@pytest.mark.parametrize("first", range(0, 120, 20))
-def test_what_is_missing_is_declared_and_nothing_else(tmp_path, first):
+@pytest.mark.parametrize("plans", [*FOUND, *((first, 20) for first in range(0, 120, 20))], ids=str)
+def test_what_is_missing_is_declared_and_nothing_else(tmp_path, plans):
     """Each capture is a process of its own. They are copies of one that has not computed
     anything, so no other thread of it has a lock, as one of this process may have."""
+    which = [plans] if plans in FOUND else map(str, plans)
     done = subprocess.run(
-        [sys.executable, __file__, str(tmp_path), str(first), "20"],
+        [sys.executable, __file__, str(tmp_path), *which],
         cwd=Path(__file__).parent,
         env={**os.environ, "OPENBLAS_NUM_THREADS": "1"},
         capture_output=True,

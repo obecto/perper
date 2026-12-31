@@ -28,12 +28,22 @@ from live_support import (
 
 from test_live import crash
 from test_live_links import hub_of
-from test_live_recovery import LEFT, as_earlier, journal_name, journals, two_of_one
+from test_live_recovery import LEFT, as_earlier, journal_name, journals, two_of_one, without_news
 
 from perper import LocalBackend
 from perper.errors import FencedError
 from perper.live import Ended, Gap, LiveConfig, LiveRows, LiveShard, events
-from perper.live.hub import LiveHub, _Entry, _from_note, _Marks, _Shard, _stops_in, _to_note
+from perper.live.hub import (
+    LiveHub,
+    _Entry,
+    _from_note,
+    _Marks,
+    _near_joined,
+    _Shard,
+    _stops_in,
+    _to_note,
+    _to_short_note,
+)
 from perper.live.journal import Journal
 
 run = asyncio.run
@@ -521,7 +531,8 @@ def test_the_keys_of_the_gap_are_published_with_it(tmp_path, has_crashed, is_los
         await hub_of(dataset)._ready.wait()
         await hub_of(dataset)._publish_now()
         for parts, gaps in found:
-            assert parts == before or missing_in(range(12, 32), gaps) == []
+            [(_, last)] = parts
+            assert gaps == ([] if parts == before else [(12, last)])
         assert found[0][0] == before and found[-1][0] == [(10, 31)]
         if is_lost:
             await take_over(dataset, "x")
@@ -605,24 +616,29 @@ def take_journal(path):
 
 
 @pytest.mark.parametrize(
-    "keys, reason, note, is_fact, is_declared",
+    "keys, reason, complete, declared",
     [
-        ((20, 22), "source", "0", False, False),
-        ((20, 22), "source", "0", True, False),
-        ((28, 33), "source", "0", False, True),
-        ((28, 33), "source", "0", True, True),
-        # A late record had no room. Nobody else knows of it.
-        ((20, 22), "overflow", "0", False, True),
-        # Earlier releases noted no occurrence, and declared a gap before its keys counted.
-        ((12, 13), "source", "", False, False),
-        ((20, 22), "source", "", False, False),
+        ((20, 22), "source", 15, []),
+        ((28, 33), "source", 15, [(31, 33)]),
+        # What was complete by then is published without saying it. Nobody else may know.
+        ((12, 13), "source", 15, [(12, 13)]),
+        ((14, 22), "source", 15, [(14, 15)]),
+        # Somebody else had published these keys before the gap came.
+        ((20, 22), "source", 30, [(20, 22)]),
+        # There was no room for a record: a new one, or one that came late.
+        ((20, 20), "overflow", 15, []),
+        ((12, 12), "overflow", 15, [(12, 12)]),
+        # Earlier releases did not note it, so nothing is left out.
+        ((20, 22), "source", None, [(20, 22)]),
+        ((28, 33), "source", None, [(28, 33)]),
     ],
 )
+@pytest.mark.parametrize("place", ["record", "state", "note", "short note"])
 def test_a_gap_in_the_journal_and_what_somebody_else_has_published(
-    tmp_path, keys, reason, note, is_fact, is_declared
+    tmp_path, keys, reason, complete, declared, place
 ):
-    """This process had published up to 15 when it noted the gap, and the other one up to 30
-    since. What is after that is still missing."""
+    """This process had published up to 15 when it lost the partition, and the other one up
+    to 30 since. What is after that is still missing."""
     steps = give("x", 10), give("y", 10), progress(15)
     assert run(capture(tmp_path, *steps, through=15)) == ([10], [])
     steps = [give(name, key) for key in (16, 25) for name in "xy"]
@@ -631,20 +647,345 @@ def test_a_gap_in_the_journal_and_what_somebody_else_has_published(
 
     [path] = journals(tmp_path)
     state = take_journal(path)
-    assert (state["lanes"]["x"], state["shards"]["one"]["closed"]) == (15, 15)
+    assert state["shards"]["one"]["closed"] == 15
+    # The capture can end before the journal says what was published last.
+    state["lanes"], state["known"] = {"x": 15, "y": 15}, {"x": 15, "y": 15}
     marks, number = _Marks(**state["shards"]["one"]), state["applied"]
-    if is_fact:
-        gap = events.Gap("x", "one", *keys, ("A",), reason, int(note))
-        write_journal(path, {**state, "facts": {gap.own_name: gap.to_fact()}})
-    else:
-        gap = _Entry("gap", "one", marks, "x", keys=keys, reason=reason, note=note, number=number)
+    gap = _Entry("gap", "one", marks, "x", keys=keys, reason=reason, note="0", number=number)
+    if complete is not None:
+        gap.complete = complete
+    if place == "state":
+        fact = events.Gap("x", "one", *keys, ("A",), reason, 0)
+        state["facts"] = {fact.own_name: fact.to_fact()}
+        # An earlier release has at least noted what was published.
+        declared = declared if complete is not None else [(31, 33)] * (keys[1] > 30)
+        state["known"]["x"] = complete
+        if complete is None:
+            del state["known"]
+        write_journal(path, state)
+    elif place == "record":
         write_journal(path, state, gap)
+    else:
+        write_journal(path, state)
+        note = json.loads(_to_note([gap]) if place == "note" else _to_short_note([gap], [], []))
+        if complete is None and place == "note":
+            del note[0][1]["complete"]
+        elif complete is None:
+            note[0][3].pop()  # It is after the marks.
+        journal, _ = Journal.open(path, 1 << 30, 4096)
+        journal.note(json.dumps(note).encode())
+        journal.close()
 
     steps = give("x", 31), give("y", 31), progress(45)
     found, gaps = run(capture(tmp_path, *steps, through=45))
     assert found == [10, 16, 25, 31]
-    first = keys[0] if keys[1] <= 30 else 31
-    assert gaps == ([(first, keys[1])] if is_declared else [])
+    # With an earlier journal it can be declared in two parts.
+    joined = [(gaps[0][0], gaps[-1][1])] if gaps else []
+    assert joined == declared
+    assert missing_in(range(joined[0][0], joined[0][1] + 1) if joined else [], gaps) == []
+
+
+def test_a_gap_that_is_not_missing_still_says_how_far_its_shard_was(tmp_path):
+    """Somebody else has published the key of one partition. In the other one of the shard
+    the keys before it were complete when the record came."""
+    steps = give("x", 10), give("y", 10), progress(15)
+    assert run(capture(tmp_path, *steps, through=15)) == ([10], [])
+
+    async def capture_x():
+        worker = LiveOnly.with_wire(live_shards=shards(one=["x"]))
+        config = LiveConfig(str(tmp_path / "else"), linger=0.05)
+        dataset = live_dataset(tmp_path, worker, backend=LocalBackend(live=config))
+        listener = await listen(dataset)
+        worker.wire.send(give("x", 20), progress(30), shard="one")
+        await until(lambda: is_through(dataset, 30, "x"))
+        await leave(listener)
+        await dataset.close()
+
+    run(capture_x())
+    [path] = journals(tmp_path)
+    state = take_journal(path)
+    state["lanes"], state["known"] = {"x": 15, "y": 15}, {"x": 15, "y": 15}
+    marks = replace(_Marks(**state["shards"]["one"]), closed=19, highest=20)
+    gap = _Entry("gap", "one", marks, "x", keys=(20, 20), reason="overflow", note="0")
+    write_journal(path, state, replace(gap, number=state["applied"], complete=15))
+
+    async def look():
+        worker = LiveOnly.with_wire(live_shards=shards(**BOTH))
+        dataset = live_dataset(tmp_path, worker)
+        listener = await listen(dataset)
+        worker.wire.send(give("y", 31), progress(45), shard="one")
+        await until(lambda: is_through(dataset, 45, "y"))
+        found = await gaps_of(dataset, "x"), await gaps_of(dataset, "y")
+        await leave(listener)
+        await dataset.close()
+        return found
+
+    of_x, of_y = run(look())
+    assert missing_in([20], of_x) == [20]
+    assert missing_in(range(16, 31), of_y) == [16, 17, 18, 19]
+
+
+def test_gaps_in_one_note_keep_the_last_complete_key():
+    """In fewer words there is only one for a shard and a partition, and the later one
+    leaves nothing out."""
+    gap = _Entry("gap", "one", _Marks(), "x", keys=(12, 13), reason="source", note="0")
+    gaps = [replace(gap, complete=30), replace(gap, keys=(14, 22), number=1, complete=15)]
+    for both in (gaps, gaps[::-1]):
+        assert [entry.complete for entry in _from_note(_to_short_note(both, [], []))] == [30, 30]
+        [joined] = _near_joined(both)
+        assert (joined.keys, joined.number, joined.complete) == ((12, 22), 1, 30)
+
+
+REPORTS = """
+import asyncio, os, sys, pathlib
+from live_support import *
+from test_live_links import hub_of
+from test_live_roles import *
+
+async def publish_meanwhile(worker):
+    dataset = live_dataset(pathlib.Path(sys.argv[1]), worker, latency=3600)
+    await dataset.start_live()
+    hub = hub_of(dataset)
+    await hub._ready.wait()
+    store = hub._store
+
+    async def publish_first(entries):
+        if any(entry.kind == "gap" and entry.reason == "source" for entry in entries):
+            hub._hurry()
+            await until(lambda: is_through(dataset, 40, "x"))
+        return await store(entries)
+
+    hub._store = publish_first
+    worker.wire.send(give("x", 36), progress(40), shard="one")
+    await until(lambda: hub._lanes["x"].complete_through() == 40)
+    worker.wire.send(lambda context: context.report_gap(36, 37), shard="one")
+    await until(lambda: any(gap.reason == "source" for gap in hub._gaps_of("x").values()))
+    os._exit(7)
+
+async def main():
+    worker = LiveOnly.with_wire(live_shards=shards(**BOTH))
+    if sys.argv[2] == "published meanwhile":
+        return await publish_meanwhile(worker)
+    is_lost = sys.argv[2] == "lost"
+    latency = 0.05 if is_lost else 3600
+    dataset = live_dataset(pathlib.Path(sys.argv[1]), worker, latency=latency)
+    await dataset.start_live()
+    hub = hub_of(dataset)
+    await hub._ready.wait()
+
+    async def take_all(_):
+        for partition in "xy":
+            await take_over(dataset, partition)
+
+    if is_lost:
+        Racing(run_of(dataset), take_all, is_early=True)
+    worker.wire.send(lambda context: context.report_gap(20, 22), shard="one")
+    await until(lambda: hub._closed.is_set() if is_lost else hub._facts)
+    os._exit(7)
+
+asyncio.run(main())
+"""
+
+
+@pytest.mark.parametrize("journal", ["new", "used"])
+@pytest.mark.parametrize("then", ["crashed", "crashed earlier", "lost"])
+def test_what_a_source_has_lost_of_published_keys_is_always_declared(tmp_path, journal, then):
+    """Somebody else has published them, and knows nothing of it. Neither does the table when
+    the one who has heard it crashes or loses the partition."""
+    if journal == "used":
+        assert run(capture(tmp_path, give("x", 10), progress(15), through=15)) == ([10], [])
+    steps = give("x", 16), give("x", 25), progress(30)
+    found, _ = run(capture(tmp_path, *steps, through=30, journal="else"))
+    assert found == [*([10] if journal == "used" else []), 16, 25]
+    crash(REPORTS, tmp_path, then)
+    if then == "crashed earlier":
+        [path] = journals(tmp_path)
+        opened, content = Journal.open(path, 1 << 30)
+        opened.close()
+        shutil.rmtree(path)
+        opened, _ = Journal.open(path, 1 << 30)
+        opened.append(*without_news(content.records, content.state))
+        opened.close()
+    if then == "lost":
+        run(capture(tmp_path, progress(35), through=35, journal="else"))
+    found, gaps = run(capture(tmp_path, give("x", 31 + 5), progress(45), through=45))
+    assert found[-3:] == [16, 25, 36]
+    assert missing_in(range(20, 23), gaps) == []
+    assert missing_in(range(16, 20), gaps) == [16, 17, 18, 19]
+    assert missing_in(range(23, 31), gaps) == [*range(23, 31)]
+
+
+def test_a_gap_that_comes_during_a_publication_is_not_taken_for_published(tmp_path):
+    """The journal can begin a segment right then, and a crash can follow."""
+
+    async def main():
+        worker = LiveOnly.with_wire(live_shards=shards(**BOTH))
+        dataset = live_dataset(tmp_path, worker)
+        listener = await listen(dataset)
+        worker.wire.send(give("x", 10), progress(11), shard="one")
+        await until(lambda: is_through(dataset, 11, "x"))
+        hub, states = hub_of(dataset), []
+
+        async def report(_):
+            worker.wire.send(lambda context: context.report_gap(13, 14), shard="one")
+            await until(lambda: hub._facts)
+            states.append(hub._state())
+
+        Racing(run_of(dataset), report, is_early=True)
+        worker.wire.send(progress(20), shard="one")
+        await until(lambda: is_through(dataset, 20, "x"))
+        await leave(listener)
+        await dataset.close()
+        return states[0]
+
+    state = run(main())
+    assert (state["lanes"]["x"], state["known"]["x"]) == (11, 20)
+    [path] = journals(tmp_path)
+    shutil.rmtree(path)
+    write_journal(path, state)
+    # From 21 on it was not listening.
+    found = run(capture(tmp_path, progress(30), through=30))
+    assert found == ([10], [(13, 14), (21, 30)])
+
+
+def test_a_gap_whose_keys_are_published_before_it_is_safe_is_declared(tmp_path):
+    """The table has them without it, and then this process crashes."""
+    assert run(capture(tmp_path, give("x", 10), progress(15), through=15)) == ([10], [])
+    crash(REPORTS, tmp_path, "published meanwhile")
+    found, gaps = run(capture(tmp_path, give("x", 41 + 5), progress(55), through=55))
+    assert found == [10, 36, 46]
+    assert missing_in(range(36, 41), gaps) == [38, 39, 40]
+
+
+def test_a_refused_publication_is_not_taken_for_published(tmp_path):
+    """The journal can begin a segment before the other partition is published again."""
+
+    async def main():
+        worker = LiveOnly.with_wire(live_shards=shards(**BOTH))
+        dataset = live_dataset(tmp_path, worker)
+        listener = await listen(dataset)
+        worker.wire.send(give("x", 10), give("y", 10), progress(11), shard="one")
+        for partition in "xy":
+            await until(lambda p=partition: is_through(dataset, 11, p))
+        hub, states = hub_of(dataset), []
+        stop = hub._stop_lane
+
+        async def stop_and_look(error):
+            states.append(hub._state()["known"])
+            return await stop(error)
+
+        hub._stop_lane = stop_and_look
+        Racing(run_of(dataset), lambda _: take_over(dataset, "x"), is_early=True)
+        worker.wire.send(give("y", 12), progress(20), shard="one")
+        await until(lambda: is_through(dataset, 20, "y"))
+        await leave(listener)
+        await dataset.close()
+        return states
+
+    assert run(main()) == [{"x": 11, "y": 11}]
+
+
+def test_a_gap_of_a_lost_partition_waits_for_the_next_capture(tmp_path):
+    """The other partitions go on, but without the role this process says nothing of it."""
+
+    async def main():
+        worker = LiveOnly.with_wire(live_shards=shards(**BOTH))
+        dataset = live_dataset(tmp_path, worker)
+        listener = await listen(dataset)
+        worker.wire.send(give("x", 10), give("y", 10), progress(15), shard="one")
+        for partition in "xy":
+            await until(lambda p=partition: is_through(dataset, 15, p))
+        Racing(run_of(dataset), lambda _: take_over(dataset, "x"), is_early=True)
+        worker.wire.send(lambda context: context.report_gap(12, 13), shard="one")
+        await until(lambda: hub_of(dataset)._lanes["x"].lost is not None)
+        worker.wire.send(give("y", 16), progress(20), shard="one")
+        await until(lambda: is_through(dataset, 20, "y"))
+        found = await gaps_of(dataset, "x"), await gaps_of(dataset, "y")
+        await leave(listener)
+        await dataset.close()
+        return found
+
+    assert run(main()) == ([], [(12, 13)])
+    _, gaps = run(capture(tmp_path, progress(30), through=30))
+    assert missing_in(range(10, 16), gaps) == [10, 11, 14, 15]
+
+
+def test_the_rest_of_a_gap_is_left_to_the_next_capture_like_the_whole(tmp_path):
+    """When no journal has it, this process remembers it for the next one."""
+
+    async def main():
+        worker = LiveOnly.with_wire(live_shards=shards(**BOTH))
+        dataset = live_dataset(tmp_path, worker)
+        listener = await listen(dataset)
+        worker.wire.send(give("x", 10), progress(11), shard="one")
+        await until(lambda: is_through(dataset, 11, "x"))
+        hub, gap = hub_of(dataset), events.Gap("x", "one", 13, 30, ("A",), "source", 0)
+        hub._facts[gap.own_name] = 0, gap.to_fact()
+        hub._left_facts |= {gap.own_name}
+        worker.wire.send(progress(20), shard="one")
+        await until(lambda: hub._lanes["x"].published == 20)
+        assert await gaps_of(dataset, "x") == [(13, 20)]
+        [left] = events.gaps_among(hub._rest().facts).values()
+        assert (left.from_key, left.to_key) == (21, 30)
+        await leave(listener)
+        await dataset.close()
+
+    run(main())
+
+
+@pytest.mark.parametrize("is_empty", [False, True])
+def test_a_gap_is_published_only_as_far_as_its_keys(tmp_path, is_empty):
+    """One shard was further than the other when the partition was lost. What it has dropped
+    after the keys that both have can still be published by somebody else."""
+    seen = []
+
+    async def lose():
+        dataset, wire, listener = await begin_two_of_one(tmp_path)
+        if not is_empty:
+            for name in "ab":
+                wire.send(row(10), progress(11), shard=name)
+            await until(lambda: is_through(dataset, 11, "default"))
+        Racing(run_of(dataset), lambda _: take_over(dataset, "default"), is_early=True)
+        wire.send(row(12), progress(50), shard="a")
+        wire.send(row(12), progress(20), shard="b")
+        assert (await fenced(listener)).role == "live/default"
+        await until(lambda: not dataset._backend._runs)
+        await dataset.close()
+
+    async def take_back():
+        dataset, wire, listener = await begin_two_of_one(tmp_path)
+        wire.send(row(25), shard="b")
+        await until(lambda: is_through(dataset, 24, "default"))
+        seen.extend(await gaps_of(dataset, "default"))
+        await leave(listener)
+        await dataset.close()
+
+    async def capture_elsewhere():
+        dataset, wire, listener = await begin_two_of_one(tmp_path, "else")
+        for name in "ab":
+            wire.send(*[row(key) for key in (25, 30, 31, 32)], progress(55), shard=name)
+        await until(lambda: is_through(dataset, 55, "default"))
+        await leave(listener)
+        await dataset.close()
+
+    async def look():
+        dataset, wire, listener = await begin_two_of_one(tmp_path)
+        for name in "ab":
+            wire.send(row(60), progress(65), shard=name)
+        await until(lambda: is_through(dataset, 65, "default"))
+        found = [(g.shard, g.from_key, g.to_key) for g in await dataset.declared_gaps()]
+        await leave(listener)
+        await dataset.close()
+        return found
+
+    run(lose())
+    run(take_back())
+    # What is there is missing for sure, and what is not there may still come.
+    assert seen and max(last for _, last in seen) == 24
+    run(capture_elsewhere())
+    gaps = [(first, last) for shard, first, last in run(look()) if shard == "a"]
+    assert missing_in(range(21 if is_empty else 12, 25), gaps) == []
+    assert missing_in(range(25, 56), gaps) == [*range(25, 56)]
 
 
 def test_a_gap_among_what_was_published_is_kept_when_journals_become_one(tmp_path):
@@ -653,7 +994,7 @@ def test_a_gap_among_what_was_published_is_kept_when_journals_become_one(tmp_pat
     run(capture_two_of_one(tmp_path, 10, False))
     [path] = journals(tmp_path)
     state = take_journal(path)
-    assert state["lanes"] == {"default": 15}
+    assert {marks["closed"] for marks in state["shards"].values()} == {15}
     for order, published, *keys in ("ab", 15, 14, 14), ("ba", 11, 12, 12):
         gap = events.Gap("default", "a", *keys, ("A",), "source", 0)
         write_journal(
@@ -892,6 +1233,13 @@ def test_a_shard_counts_from_its_first_key_or_after_what_was_dropped(dropped, fi
     assert shard.first_key("x") is None
     shard.done = _Marks(first=30)
     assert (shard.first_key("x"), shard.first_key("y")) == (first, 30)
+
+
+async def begin_two_of_one(tmp_path, journal="journal"):
+    worker = LiveOnly.with_wire(live_shards=two_of_one())
+    config = LiveConfig(str(tmp_path / journal), linger=0.05)
+    dataset = live_dataset(tmp_path, worker, backend=LocalBackend(live=config))
+    return dataset, worker.wire, await listen(dataset)
 
 
 async def capture_two_of_one(tmp_path, key=20, is_lost=True):

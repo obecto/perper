@@ -1157,8 +1157,11 @@ def test_a_full_journal_is_a_gap_and_never_more_than_its_limit(tmp_path):
         await until(lambda: published_through(dataset, 198, "p"))
         worker.wire.send(row(400, 400), row(401, 401), shard="a")
         await listener.until(lambda l: 401 in l.seqs)
+        await until(lambda: published_through(dataset, 299, "p"))
         declared = [g for g in await dataset.declared_gaps() if g.reason == "overflow"]
-        assert len(declared) == 1 and declared[0].to_key == 199
+        declared.sort(key=lambda gap: gap.from_key)
+        # Its last key came into the table later than the others, and the gap with it.
+        assert [g.to_key for g in declared] == [198, 199] and declared[1].from_key == 199
         found = {seq for _, seq, _ in await stored(dataset, 1, 198, ("p",))}
         assert found == {seq for seq in listener.seqs if seq < declared[0].from_key} | {1000}
         await listener.close()
@@ -4366,7 +4369,8 @@ def test_a_table_without_its_code_is_followed_in_order(tmp_path):
 @pytest.mark.parametrize("start", [None, 5, 21, 24])
 @pytest.mark.parametrize("how", ["waiting", "in the table", "after a restart"])
 def test_who_comes_later_hears_of_a_gap_after_the_complete_keys(tmp_path, start, how):
-    """The table can have a gap before its keys, for which another shard is still due."""
+    """The table can have a gap before its keys, for which another shard is still due: from an
+    earlier release, or because the journal needed the room."""
 
     async def main():
         worker = LiveOnly.with_wire(live_shards=shards(a=["default"], b=["default"]))
@@ -4379,6 +4383,8 @@ def test_who_comes_later_hears_of_a_gap_after_the_complete_keys(tmp_path, start,
         if how != "waiting":
             [run_of_it] = dataset._backend._runs.values()
             await run_of_it._live._publish_now()
+            assert await dataset.declared_gaps() == []
+            await run_of_it._live._make_room()
             assert [gap.from_key for gap in await dataset.declared_gaps()] == [23]
         if how == "after a restart":
             await leave(first)

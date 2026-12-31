@@ -374,9 +374,20 @@ def as_earlier(tmp_path, order):
     shutil.rmtree(path)
     state = {**found.state, "shards": {each: found.state["shards"][each] for each in order}}
     journal, _ = Journal.open(path.with_name(name), 1 << 30)
-    journal.append(found.records, state)
+    journal.append(*without_news(found.records, state))
     journal.close()
     return path.with_name(name)
+
+
+def without_news(records, state):
+    """What a journal has, as earlier releases wrote it: without how far the table was."""
+    found = []
+    for number, content in records:
+        entry = _Entry.decode(number, content)
+        meta = {name: value for name, value in entry.meta().items() if name != "complete"}
+        entry.meta = lambda meta=meta: meta
+        found.append((number, entry.encode()))
+    return found, {name: value for name, value in state.items() if name != "known"}
 
 
 async def recovers(tmp_path, order, keys):
