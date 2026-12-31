@@ -1,10 +1,13 @@
 <!doctype html>
 <!--
-  Source of the PNG files in this folder. Every <figure> becomes <id>-light.png and <id>-dark.png:
+  Source of the pictures in this folder. Every <figure> becomes <id>-light.png and <id>-dark.png:
   open this page in Chromium with a device scale factor of 2, set data-theme on <html> to "light" or
   "dark", and take a screenshot of the figure with a transparent page background.
 
   A figure is 760 px wide and is read at about 324 px on a phone. Keep every text at 26 px or more.
+
+  The logo is not drawn here: logo-light.png and logo-dark.png are logo-light.svg and logo-dark.svg
+  at 220 x 140 px, also with a device scale factor of 2 and a transparent background.
 -->
 <html lang="en" data-theme="light">
 <meta charset="utf-8">
@@ -50,20 +53,6 @@
   .tip { fill: var(--line); }
   text { font-family: "Noto Sans", sans-serif; fill: var(--ink); }
 </style>
-
-<!-- The emblem: the letter p. The stem is a stack of stored records, the bowl is the stream. -->
-<figure id="emblem" style="width:200px;height:200px;padding:0;border:0;background:none">
-  <svg width="200" height="200" viewBox="0 0 200 200">
-    <defs>
-      <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#17466f"/><stop offset="1" stop-color="#08203a"/></linearGradient>
-      <linearGradient id="bowl" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5eead4"/><stop offset="1" stop-color="#10b981"/></linearGradient>
-    </defs>
-    <rect x="2" y="2" width="196" height="196" rx="46" fill="url(#tile)" stroke="#2f6796" stroke-width="3"/>
-    <circle cx="112" cy="84" r="37" fill="none" stroke="url(#bowl)" stroke-width="20"/>
-    <circle cx="112" cy="84" r="9" fill="#fff"/>
-    <g fill="#fff"><rect x="48" y="37" width="24" height="26" rx="6"/><rect x="48" y="70" width="24" height="26" rx="6"/><rect x="48" y="103" width="24" height="26" rx="6"/><rect x="48" y="136" width="24" height="26" rx="6" fill="#5eead4"/></g>
-  </svg>
-</figure>
 
 <figure id="overview">
   <div class="card center" style="width:430px;margin:0 auto"><b>Your source</b><span class="soft">history, live, or both</span></div>

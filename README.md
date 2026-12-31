@@ -1,8 +1,10 @@
-<p align="center">
-  <img src="docs/images/emblem.png" width="96" height="96" alt="Perper emblem: the letter p, with a stem of stored records and a round stream">
-</p>
-
-<h1 align="center">Perper</h1>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/logo-light.png">
+    <img src="docs/images/logo-light.png" width="220" alt="Perper">
+  </picture>
+</h1>
 
 <p align="center"><strong>Describe a data stream once, then read it from history or live. Perper computes only what is missing.</strong></p>
 
