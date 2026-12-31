@@ -1,42 +1,53 @@
-# Perper
+<p align="center">
+  <img src="docs/images/emblem.png" width="96" height="96" alt="Perper emblem: the letter p, with a stem of stored records and a round stream">
+</p>
 
-**Perper is a library for data streams that you describe once and then read in any way you need.** You
-write how the records of a source are obtained. Perper computes what is missing, stores it, and gives
-the same records to every reader, whether they ask for last month, for the last minute, or for what
-arrives next. The core is written in Rust and the interface is Python.
+<h1 align="center">Perper</h1>
+
+<p align="center"><strong>Describe a data stream once, then read it from history or live. Perper computes only what is missing.</strong></p>
+
+<p align="center"><sub>Rust core · Python 3.11+ · Delta Lake · Apache Arrow · Parquet · Ray (optional)</sub></p>
+
+<p align="center"><a href="#quickstart"><strong>Quickstart</strong></a> &nbsp;·&nbsp; <a href="#more-examples">Examples</a> &nbsp;·&nbsp; <a href="#how-it-works">How it works</a> &nbsp;·&nbsp; <a href="#limitations">Limitations</a> &nbsp;·&nbsp; <a href="docs/architecture.md">Specification</a></p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/overview-light.png">
+    <img src="docs/images/overview-light.png" width="640" alt="Your source gives history, live records, or both. Perper asks it only for what is missing. It keeps the records in the order of their keys: some are stored, missing ones are computed once, and live ones follow. They are kept in Delta Lake tables in a directory or on S3. From Perper you read a period, follow live records, or derive a new stream.">
+  </picture>
+</p>
+
+| Rust core | Delta Lake | One commit | No server |
+| :---: | :---: | :---: | :---: |
+| with a Python interface | on disk or on S3 | for rows and coverage | runs in your program |
 
 > [!NOTE]
-> This is a preliminary version, and the interface may still change. It has no package on PyPI or
-> crates.io yet, so you build it from source. The `perper` package currently on PyPI is an earlier
+> **This is a preliminary version.** The interface may still change, and there is no package on PyPI or
+> crates.io yet, so you build it from source. The `perper` package that is on PyPI today is an earlier
 > library with a different design. `pip install perper` does not give you what this page describes.
 
 ## What is it for?
 
-Many programs work with records that have an order: sensor readings, log lines, measurements, results
-of a long computation. The same questions come back each time. Which part do I already have? Is this
-hole a quiet night or a lost connection? Who else is computing the same thing right now? How do I go
-from the stored records to the live ones without losing any?
+Many programs work with records that have an order: sensor readings, log lines, measurements, results of
+a long computation. The same questions come back each time. Which part do I already have? Is this hole a
+quiet night or a lost connection? How do I go from the stored records to the live ones?
 
-With Perper you answer only one question: how to get the records between two keys, or the new ones as
-they arrive. It does the rest:
+With Perper you write one thing: how to get the records between two keys, or the new ones as they
+arrive. It does the rest. It helps when
 
-<p align="center">
-  <img src="docs/images/perper-flow.png" width="440" alt="Your source, with history, live records or both, feeds Perper. Perper writes to and reads from Delta Lake tables in a directory or on S3. From Perper you read a period, follow live records or compute another stream.">
-</p>
-
-It is useful when
-
-- records are slow or expensive to get, and several programs need them
-- you have to know which periods are complete, and not only which rows you have
-- the same data is read as history and live
-- a result depends on other streams, and you want to know from which version it was computed
+- **records are slow or expensive to get**, and several programs need them, such as a weather archive
+  behind a slow service
+- **you must know which periods are covered**, and not only which rows you have
+- **the same data is read as history and live**, for example in a report and on a dashboard
+- **a result depends on other streams**, and you want to know from which version it was computed
 
 It is more than you need for data that fits in one file and is read by one program.
 
-## Install it from source
+## Quickstart
 
-You need Linux, Python 3.11 or newer, and [Rust](https://rustup.rs) 1.95 or newer. The first build
-compiles the storage libraries too and takes a while.
+You need Linux, Python 3.11 or newer, and [Rust](https://rustup.rs) 1.95 or newer. The first build also
+compiles the storage libraries and takes a while.
 
 ```sh
 git clone https://github.com/obecto/perper
@@ -46,46 +57,7 @@ python3 -m venv .venv
 pip install .
 ```
 
-`pip install ".[ray]"` adds what is needed to share the work on a [Ray](https://www.ray.io) cluster.
-Use only a cluster in which you trust every participant: errors travel between its processes as pickled
-Python objects, and reading such an object can run code.
-
-## A few examples
-
-**Describe a stream.** Each record has a key and a value. The keys give the order. Here the key is the
-minute:
-
-```python
-import asyncio
-
-from perper import VirtualStream
-
-
-class Temperature(VirtualStream):
-    async def enumerate_range(self, from_key, to_key, cancellation_token=None):
-        for minute in range(from_key, to_key + 1):
-            yield minute, 20.0 + minute % 5
-
-
-async def main():
-    fahrenheit = Temperature().map(lambda minute, celsius: celsius * 9 / 5 + 32)
-    async for minute, value in fahrenheit.enumerate_range(0, 3):
-        print(minute, value)
-
-
-asyncio.run(main())
-```
-
-```text
-0 68.0
-1 69.8
-2 71.6
-3 73.4
-```
-
-**Read a period.** The `VirtualStream` above computes its records again at every read. To store them,
-describe the source as a `VirtualDatasetWorker`, where `_retrieve_range` does what `enumerate_range` did,
-and make a dataset from it with `VirtualDataset.create`. Save this as `temperature.py`:
+Describe a source and read two periods that overlap. Save this as `temperature.py`:
 
 ```python
 # temperature.py
@@ -102,21 +74,27 @@ class Temperature(VirtualDatasetWorker):
     params_schema = {"room": str}
 
     async def _retrieve_range(self, from_key, to_key):
-        print(f"asking the sensor in the {self.params['room']} for {from_key} to {to_key}")
+        print(f"asking the {self.params['room']} sensor for {from_key} to {to_key}")
         for minute in range(from_key, to_key + 1):
             yield minute, {"celsius": 20.0 + minute % 5}
 
 
-def temperature(room):
+def storage():
     Path("data").mkdir(exist_ok=True)
-    storage = StorageConfig.local("data", cache_dir="cache")
-    return VirtualDataset.create("temperature", Temperature, params={"room": room}, storage=storage)
+    return StorageConfig.local("data", cache_dir="cache")
+
+
+def temperature(room):
+    return VirtualDataset.create(
+        "temperature", Temperature, params={"room": room}, storage=storage()
+    )
 
 
 async def main():
     kitchen = temperature("kitchen")
     for first, last in [(0, 59), (30, 89)]:
-        readings = [item async for item in kitchen.to_stream().enumerate_range(first, last)]
+        stream = kitchen.to_stream()
+        readings = [item async for item in stream.enumerate_range(first, last)]
         print(len(readings), "readings")
     await kitchen.close()
 
@@ -125,18 +103,33 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-The two periods overlap, and the second read asks the sensor only for the new part:
+Run `python temperature.py`. The second read asks the sensor only for the new part:
 
 ```text
-asking the sensor in the kitchen for 0 to 59
+asking the kitchen sensor for 0 to 59
 60 readings
-asking the sensor in the kitchen for 60 to 89
+asking the kitchen sensor for 60 to 89
 60 readings
 ```
 
-**See what is missing.** Perper keeps a record of the periods that are covered, so a period that nobody
-has computed is never mistaken for silence. A reader can also ask only for what is stored. This example
-continues the previous one, so run `python temperature.py` first and then this program in the same folder:
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/reads-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/reads-light.png">
+    <img src="docs/images/reads-light.png" width="600" alt="Every minute is computed once. The first read, minutes 0 to 59, asks the source. The second read, 30 to 89, takes 30 to 59 from storage and asks the source only for 60 to 89. After both, minutes 0 to 89 are stored and ready for the next reader.">
+  </picture>
+</p>
+
+Run it again, and it does not ask the sensor at all.
+
+## More examples
+
+The first two continue the quickstart, so run them in the same folder and in this order.
+
+### See what is missing
+
+Perper records which periods are covered, so a period that nobody has computed is never mistaken for
+silence. A reader can also ask only for what is stored:
 
 ```python
 import asyncio
@@ -154,8 +147,8 @@ async def main():
     try:
         async for minute, reading in stored.enumerate_range(80, 119):
             last = minute
-    except UncoveredError as error:
-        print(f"stopped after {last}: {error}")
+    except UncoveredError:
+        print("nothing is stored after", last)
 
     await kitchen.ensure_data(0, 119)
     print("missing:", await kitchen.find_gaps(0, 119))
@@ -167,19 +160,66 @@ asyncio.run(main())
 
 ```text
 missing: [(90, 119)]
-stopped after 89: version 3 of the dataset 'temperature' does not cover [90, 119]
-asking the sensor in the kitchen for 90 to 119
+nothing is stored after 89
+asking the kitchen sensor for 90 to 119
 missing: []
 ```
+
+<details>
+<summary>What does <code>pin=False</code> change?</summary>
+<br>
 
 By default, reading computes any periods that are not covered and pins the version of the table that it
 reads: a note in the storage protects its files from being cleaned up. With `pin=False` a stream only
 reads. It writes nothing to the storage, only to the local cache, and stops with an error at the first
-period that is not covered. A declared gap, where records of a live source may be lost, counts as covered
-and does not stop it. `find_incomplete` shows these gaps too.
+period that is not covered.
 
-**Follow live data.** The source gives records as they arrive. Each one is written to a journal on the
-local disk before anybody sees it, and is stored with the rest soon after:
+A declared gap, where records of a live source may be lost, counts as covered and does not stop it.
+`find_incomplete` shows these gaps too.
+
+</details>
+
+### Derive a new stream
+
+`map` makes a new stream from an existing one, and `to_dataset` stores its results as well. (For records
+that need no storage at all, write a `VirtualStream` instead of a dataset. It computes them at every read.)
+
+```python
+import asyncio
+
+from temperature import storage, temperature
+
+
+def to_fahrenheit(minute, reading):
+    return {"fahrenheit": reading["celsius"] * 9 / 5 + 32}
+
+
+async def main():
+    kitchen = temperature("kitchen")
+    fahrenheit = kitchen.to_stream().map(to_fahrenheit)
+    stored = fahrenheit.to_dataset("fahrenheit", storage=storage())
+    async for minute, reading in stored.to_stream().enumerate_range(118, 121):
+        print(minute, reading)
+    await stored.close()
+    await kitchen.close()
+
+
+asyncio.run(main())
+```
+
+Minutes 120 and 121 are new, so the request goes all the way back to the sensor:
+
+```text
+asking the kitchen sensor for 120 to 121
+118 {'fahrenheit': 73.4}
+119 {'fahrenheit': 75.2}
+120 {'fahrenheit': 68.0}
+121 {'fahrenheit': 69.8}
+```
+
+### Follow live records
+
+The source gives records as they arrive. This example stands on its own:
 
 ```python
 import asyncio
@@ -197,7 +237,8 @@ class Doorbell(VirtualDatasetWorker):
     async def _retrieve_live(self, cancellation_event):
         for visitor in ("Ada", "Grace", "Alan"):
             await asyncio.sleep(0.1)
-            yield self.context.receive_key(), {"visitor": visitor}  # the key is the time of arrival
+            # The key is the time of arrival.
+            yield self.context.receive_key(), {"visitor": visitor}
         await cancellation_event.wait()
 
 
@@ -211,7 +252,8 @@ async def main():
     )
     visitors = []
     subscription = await doorbell.subscribe()
-    async for event in subscription:  # records, and also watermarks, losses and late changes
+    # Events are records, and also watermarks, losses and late changes.
+    async for event in subscription:
         if isinstance(event, Rows):
             visitors += [item["visitor"] for _, item in event.rows]
         if len(visitors) == 3:
@@ -228,6 +270,16 @@ asyncio.run(main())
 ['Ada', 'Grace', 'Alan']
 ```
 
+With a journal, each record is on the local disk before anybody sees it. It reaches the table soon after:
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/live-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/live-light.png">
+    <img src="docs/images/live-light.png" width="600" alt="From arrival to history. A live record arrives and is written to a journal on the local disk before anybody sees it. From there, subscribers get it at once, and the Delta Lake table gets it soon after.">
+  </picture>
+</p>
+
 ## How it works
 
 **A dataset is known by its definition.** Its name, the version of its code, its parameters and its
@@ -237,18 +289,42 @@ inputs make its identity. Whoever uses the same definition finds the same stored
 Ray they share it inside one process, if they use the same local backend. With Ray all processes of a
 cluster share it, if they use the same Ray namespace and compatible settings.
 
-**Records and proof belong together.** Rows and the statement that their period is covered are stored in
+**Rows and proof belong together.** Rows and the statement that their period is covered are stored in
 one transaction. After a crash a period is either covered, with all rows that were published for it, or
 still open.
 
 **Versions stay readable.** Each change makes a new version of the table. A read of a fixed version,
-`to_stream(version=...)`, stays the same when late records arrive or an interval is corrected. A read
-that also fills gaps can go on with newer versions, and it does not check again what it has already
-given. Results that depend on a corrected interval are computed again by the application, not by Perper.
+`to_stream(version=...)`, stays the same when late records arrive or an interval is corrected, for as
+long as its files are kept.
 
-**The core stands alone.** The Rust crate `perper-core` needs neither Python nor Ray nor storage, so a Rust
-program can embed it. See the
+<details>
+<summary>What if the data changes while I read?</summary>
+<br>
+
+A read that also fills gaps can go on with newer versions, and it does not check again what it has
+already given. Results that depend on a corrected interval are computed again by the application, not by
+Perper.
+
+</details>
+
+### Architecture
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/architecture-light.png">
+    <img src="docs/images/architecture-light.png" width="600" alt="A Python program uses the Python interface: streams, datasets, live and catalog. The work runs in its process, or on a Ray cluster if you choose. Below it are the Rust crates: perper-delta for tables, files and the local cache, and perper-core for identity, ranges and coordination. A Rust program can use perper-core directly. The Delta Lake tables are in a directory or on S3.">
+  </picture>
+</p>
+
+The crate `perper-core` needs neither Python nor Ray nor storage, so a Rust program can embed it. See the
 [example](crates/perper-core/examples/rolling_sum_embedded.rs).
+
+To share the work on a [Ray](https://www.ray.io) cluster, install with `pip install ".[ray]"`.
+
+> [!WARNING]
+> Use only a Ray cluster in which you trust every participant. Errors travel between its processes as
+> pickled Python objects, and reading such an object can run code.
 
 ## Limitations
 
@@ -274,10 +350,11 @@ Next come a stable interface and the first packages. There is no date for them.
 
 ## Learn more and take part
 
-- [docs/architecture.md](docs/architecture.md) is the specification. The numbers such as §5.2 in the
-  comments of the code refer to it.
-- [CONTRIBUTING.md](CONTRIBUTING.md) describes how to run the tests and suggest a change.
-- Questions and problems are welcome in the [issues](https://github.com/obecto/perper/issues).
+| | |
+| :--- | :--- |
+| [Specification](docs/architecture.md) | What the library promises and how its parts work together. It also describes things that do not work yet. The numbers such as §5.2 in the comments of the code refer to it. |
+| [Contributing](CONTRIBUTING.md) | Where things are, how to run the tests and how to suggest a change. |
+| [Issues](https://github.com/obecto/perper/issues) | Questions and problems are welcome. |
 
 ## License
 

@@ -1,0 +1,167 @@
+<!doctype html>
+<!--
+  Source of the PNG files in this folder. Every <figure> becomes <id>-light.png and <id>-dark.png:
+  open this page in Chromium with a device scale factor of 2, set data-theme on <html> to "light" or
+  "dark", and take a screenshot of the figure with a transparent page background.
+
+  A figure is 800 px wide and is read at about 358 px on a phone. Keep every text at 25 px or more.
+-->
+<html lang="en" data-theme="light">
+<meta charset="utf-8">
+<title>Images of the Perper README</title>
+<style>
+  :root {
+    --page: #f1f6fa; --edge: #c3d3e0;
+    --ink: #0b2036; --soft: #3d566d; --line: #55708a;
+    --card: #ffffff; --card-edge: #b9cbda;
+    --deep-1: #12395c; --deep-2: #0a2540; --deep-edge: #0a2540; --deep-soft: #c3d6e6;
+    --stored: #10a37f; --stored-ink: #04664d; --stored-soft: #dcf5ec;
+    --new: #22b8cf; --new-ink: #0b6577; --new-soft: #dcf4f8;
+  }
+  [data-theme="dark"] {
+    --page: #0b1828; --edge: #27405a;
+    --ink: #f1f6fa; --soft: #b4c6d6; --line: #7f9bb4;
+    --card: #12263b; --card-edge: #34516d;
+    --deep-1: #17466f; --deep-2: #0f3150; --deep-edge: #2f6796; --deep-soft: #c9dcec;
+    --stored: #2dd4a4; --stored-ink: #6ee7c3; --stored-soft: #0f3a35;
+    --new: #38cfe6; --new-ink: #7fe3f2; --new-soft: #0e3a49;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body { font: 400 26px/1.32 "Noto Sans", sans-serif; color: var(--ink); background: transparent; }
+  figure { width: 800px; margin: 0 0 40px; padding: 40px; border-radius: 28px; border: 2px solid var(--edge);
+           background: var(--page); }
+  svg { display: block; overflow: visible; }
+  h2 { font-size: 38px; line-height: 1.2; letter-spacing: -.5px; }
+  b { font-weight: 700; }
+  .soft { color: var(--soft); }
+  .row { display: flex; gap: 20px; }
+  .row > * { flex: 1; }
+  .card { background: var(--card); border: 2px solid var(--card-edge); border-radius: 18px; padding: 20px 24px; }
+  .card b { display: block; font-size: 29px; line-height: 1.25; }
+  .center { text-align: center; }
+  .deep { background: linear-gradient(180deg, var(--deep-1), var(--deep-2)); border: 2px solid var(--deep-edge);
+          border-radius: 22px; padding: 26px 30px; color: #fff; }
+  .deep .soft { color: var(--deep-soft); }
+  .deep .card { background: #ffffff14; border-color: #ffffff40; }
+  .stored { background: var(--stored-soft); border-color: var(--stored); }
+  .new { background: var(--new-soft); border-color: var(--new); }
+  .down { height: 58px; }
+  .arrow { stroke: var(--line); stroke-width: 4; fill: none; }
+  .tip { fill: var(--line); }
+  text { font-family: "Noto Sans", sans-serif; fill: var(--ink); }
+</style>
+
+<!-- The emblem: the letter p. The stem is a stack of stored records, the bowl is the stream. -->
+<figure id="emblem" style="width:200px;height:200px;padding:0;border:0;background:none">
+  <svg width="200" height="200" viewBox="0 0 200 200">
+    <defs>
+      <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#17466f"/><stop offset="1" stop-color="#08203a"/></linearGradient>
+      <linearGradient id="bowl" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5eead4"/><stop offset="1" stop-color="#10b981"/></linearGradient>
+    </defs>
+    <rect x="2" y="2" width="196" height="196" rx="46" fill="url(#tile)" stroke="#2f6796" stroke-width="3"/>
+    <circle cx="112" cy="84" r="37" fill="none" stroke="url(#bowl)" stroke-width="20"/>
+    <circle cx="112" cy="84" r="9" fill="#fff"/>
+    <g fill="#fff"><rect x="48" y="37" width="24" height="26" rx="6"/><rect x="48" y="70" width="24" height="26" rx="6"/><rect x="48" y="103" width="24" height="26" rx="6"/><rect x="48" y="136" width="24" height="26" rx="6" fill="#5eead4"/></g>
+  </svg>
+</figure>
+
+<figure id="overview">
+  <div class="card center" style="width:430px;margin:0 auto"><b>Your source</b><span class="soft">history, live, or both</span></div>
+  <svg class="down" width="716" height="58"><path class="arrow" d="M358 4V40"/><path class="tip" d="M346 36h24l-12 18z"/><text x="384" y="37" font-size="25" style="fill:var(--soft)">only what is missing</text></svg>
+  <div class="deep" style="padding-bottom:0">
+    <div style="display:flex;justify-content:space-between;align-items:baseline"><b style="font-size:38px">Perper</b><span class="soft">keys in order →</span></div>
+    <svg width="652" height="74" style="margin:18px 0 16px" id="track"></svg>
+    <div style="display:flex;justify-content:space-between">
+      <span><svg width="26" height="26" style="display:inline;vertical-align:-3px"><rect x="1" y="1" width="24" height="24" rx="6" fill="#2dd4a4"/></svg> stored</span>
+      <span><svg width="26" height="26" style="display:inline;vertical-align:-3px"><rect x="2" y="2" width="22" height="22" rx="5" fill="none" stroke="#67e0f2" stroke-width="3" stroke-dasharray="6 4"/></svg> missing, computed once</span>
+      <span><svg width="26" height="26" style="display:inline;vertical-align:-3px"><circle cx="13" cy="13" r="9" fill="#fff"/></svg> live</span>
+    </div>
+    <div class="center" style="margin:24px -30px 0;padding:14px;border-top:2px solid #ffffff33;background:#ffffff12;border-radius:0 0 20px 20px"><b>Delta Lake tables</b> in a directory or on S3</div>
+  </div>
+  <svg class="down" width="716" height="58"><g id="three"><path class="arrow" d="M112 4V40"/><path class="tip" d="M100 36h24l-12 18z"/><path class="arrow" d="M358 4V40"/><path class="tip" d="M346 36h24l-12 18z"/><path class="arrow" d="M604 4V40"/><path class="tip" d="M592 36h24l-12 18z"/></g></svg>
+  <div class="row center">
+    <div class="card stored" style="padding:20px 8px"><b>Read</b>a period</div>
+    <div class="card stored" style="padding:20px 8px"><b>Follow</b>live records</div>
+    <div class="card stored" style="padding:20px 8px"><b>Derive</b>a new stream</div>
+  </div>
+</figure>
+<script>
+  // The track of the overview: 13 places for keys.
+  const states = "sssssmmmsslll", w = 42, step = 50.8;
+  document.getElementById("track").innerHTML = [...states].map((s, i) => {
+    const x = i * step;
+    if (s == "s") return `<rect x="${x}" y="8" width="${w}" height="58" rx="10" fill="#2dd4a4"/>`;
+    if (s == "m") return `<rect x="${x + 2}" y="10" width="${w - 4}" height="54" rx="9" fill="#67e0f2" fill-opacity=".16" stroke="#67e0f2" stroke-width="3" stroke-dasharray="9 6"/>`;
+    return `<circle cx="${x + w / 2}" cy="37" r="${13 - (i - 10) * 1.5}" fill="#fff"/>`;
+  }).join("");
+  // The long arrow of the architecture, as high as the column beside it.
+  addEventListener("load", () => {
+    const long = document.getElementById("long"), h = long.parentElement.firstElementChild.offsetHeight;
+    long.outerHTML = `<svg width="256" height="${h}"><path class="arrow" d="M128 4V${h - 18}"/><path class="tip" d="M116 ${h - 22}h24l-12 18z"/></svg>`;
+  });
+</script>
+
+<figure id="reads">
+  <h2>Every minute is computed once</h2>
+  <svg width="716" height="452" viewBox="0 0 716 452" style="margin-top:26px">
+    <!-- 90 minutes on 716 px. -->
+    <g font-size="27" font-weight="700">
+      <text x="0" y="24">First read: 0 to 59</text>
+      <text x="0" y="170">Second read: 30 to 89</text>
+      <text x="0" y="316">Stored after both</text>
+    </g>
+    <g stroke-width="3">
+      <rect x="1.5" y="40" width="474" height="72" rx="14" style="fill:var(--new-soft);stroke:var(--new)"/>
+      <rect x="240" y="186" width="235" height="72" rx="14" style="fill:var(--stored-soft);stroke:var(--stored)"/>
+      <rect x="483" y="186" width="231" height="72" rx="14" style="fill:var(--new-soft);stroke:var(--new)"/>
+      <rect x="1.5" y="332" width="713" height="72" rx="14" style="fill:var(--stored-soft);stroke:var(--stored)"/>
+    </g>
+    <g font-size="26" font-weight="600" text-anchor="middle">
+      <text x="238" y="85" style="fill:var(--new-ink)">asks the source</text>
+      <text x="357" y="231" style="fill:var(--stored-ink)">from storage</text>
+      <text x="598" y="231" style="fill:var(--new-ink)">asks the source</text>
+      <text x="358" y="377" style="fill:var(--stored-ink)">0 to 89, ready for the next reader</text>
+    </g>
+    <path d="M239 410v10M479 410v10M2 410v10M714 410v10" stroke-width="3" style="stroke:var(--line)"/>
+    <g font-size="25" style="--ink:var(--soft)"><text x="0" y="448">0</text><text x="239" y="448" text-anchor="middle">30</text><text x="479" y="448" text-anchor="middle">60</text><text x="716" y="448" text-anchor="end">minute 89</text></g>
+  </svg>
+</figure>
+
+<figure id="live">
+  <h2>From arrival to history</h2>
+  <div style="height:24px"></div>
+  <div class="card center"><b>A live record arrives</b></div>
+  <svg class="down" width="716" height="58"><path class="arrow" d="M358 4V40"/><path class="tip" d="M346 36h24l-12 18z"/></svg>
+  <div class="deep center"><b style="font-size:31px">Journal on the local disk</b><div class="soft">written before anybody sees the record</div></div>
+  <svg class="down" width="716" height="58"><path class="arrow" d="M174 4V40"/><path class="tip" d="M162 36h24l-12 18z"/><path class="arrow" d="M542 4V40"/><path class="tip" d="M530 36h24l-12 18z"/></svg>
+  <div class="row center">
+    <div class="card new"><b>Subscribers</b>at once</div>
+    <div class="card stored"><b>Delta Lake table</b>soon after</div>
+  </div>
+</figure>
+
+<figure id="architecture">
+  <div class="row center">
+    <div class="card" style="flex:none;width:440px;align-content:center"><b>Your Python program</b></div>
+    <div class="card" style="padding:20px 4px"><b>Your Rust program</b></div>
+  </div>
+  <div style="display:flex;gap:20px">
+    <div style="width:440px">
+      <svg class="down" width="440" height="58"><path class="arrow" d="M220 4V40"/><path class="tip" d="M208 36h24l-12 18z"/></svg>
+      <div class="card new"><b>Python interface</b>streams, datasets, live, catalog
+        <div style="border-top:2px solid var(--new);margin:14px 0 12px;opacity:.5"></div>
+        <span class="soft">Work runs in your process, or on a Ray cluster if you choose.</span></div>
+      <svg class="down" width="440" height="58"><path class="arrow" d="M220 4V40"/><path class="tip" d="M208 36h24l-12 18z"/></svg>
+    </div>
+    <svg width="256" height="auto" style="flex:1" viewBox="0 0 256 330" preserveAspectRatio="none" id="long"></svg>
+  </div>
+  <div class="deep">
+    <b style="font-size:31px">Rust crates</b>
+    <div class="row" style="margin-top:14px;align-items:stretch">
+      <div class="card" style="padding:18px 20px"><b>perper-delta</b>tables, files and the local cache</div>
+      <div class="card" style="padding:18px 20px"><b>perper-core</b>identity, ranges, coordination</div>
+    </div>
+  </div>
+  <svg class="down" width="716" height="58"><path class="arrow" d="M184 18V40"/><path class="tip" d="M172 36h24l-12 18zM172 22h24l-12-18z"/></svg>
+  <div class="card stored center"><b>Delta Lake tables</b>in a directory or on S3</div>
+</figure>
