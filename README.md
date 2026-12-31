@@ -20,14 +20,9 @@ from the stored records to the live ones without losing any?
 With Perper you answer only one question: how to get the records between two keys, or the new ones as
 they arrive. It does the rest:
 
-```mermaid
-flowchart LR
-    source["Your source<br/>(history, live or both)"] --> perper["Perper"]
-    perper <--> store[("Delta Lake tables<br/>in a directory or on S3")]
-    perper --> period["Read a period"]
-    perper --> live["Follow live"]
-    perper --> other["Compute another stream"]
-```
+<p align="center">
+  <img src="docs/images/perper-flow.png" width="440" alt="Your source, with history, live records or both, feeds Perper. Perper writes to and reads from Delta Lake tables in a directory or on S3. From Perper you read a period, follow live records or compute another stream.">
+</p>
 
 It is useful when
 
