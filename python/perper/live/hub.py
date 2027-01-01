@@ -1295,9 +1295,10 @@ class LiveHub:
             if partition in self._lanes and not await self._stop_lane(copy.copy(error)):
                 raise error
         await self._note_stops()
-        await self._note_left()
-        # Before this the desk keeps what it has.
+        # Before this the desk keeps what it has. After it, what is noted is not left again if
+        # the rest fails.
         self._attempts = {name: attempt for name, (attempt, _) in terms.attempts.items()}
+        await self._note_left()
         self._writer_id = terms.writer
         for shard in self._shards.values():
             known = [self._lanes[p].covered for p in shard.spec.partitions]
@@ -2275,27 +2276,28 @@ class LiveHub:
 
     async def _note_left(self) -> None:
         """Has the journal keep the gaps that only this process knows, as soon as its note has
-        room. They wait for their keys already, so nothing else changes."""
+        room. They wait for their keys already, so nothing else changes. What the note has
+        already does not matter: it can be for fewer keys than it says, see :meth:`_what_counts`."""
         if self._journal is None or not self._left_facts:
             return
         async with self._writing:
-            for name in self._left_facts:
-                # Looked up only now, since meanwhile it can be published, or filled in part,
-                # and then what is left has another name.
-                if name not in (left := self._left_gaps()):
-                    continue
-                complete, gap = left[name]
-                if not self._is_noted(gap):
-                    entry = _Entry("gap", gap.shard, self._shards[gap.shard].done, gap.partition)
-                    entry = replace(entry, keys=(gap.from_key, gap.to_key), reason=gap.reason)
-                    entry = replace(entry, note=str(gap.occurrence), complete=complete)
-                    entry.number = self._next_number
-                    if not await self._write_note([*self._noted, entry], self._owed):
-                        return
-                    self._noted = [*self._noted, entry]
-                    self._next_number = self._applied = entry.number + 1
-                left = self._left_gaps()
-                self._left_facts -= {each for each in left if self._is_noted(left[each][1])}
+            # Looked up anew for each one, since meanwhile it can be published, or filled in
+            # part, and then what is left has another name.
+            while left := self._left_gaps():
+                complete, gap = next(iter(left.values()))
+                entry = _Entry("gap", gap.shard, self._shards[gap.shard].done, gap.partition)
+                entry = replace(entry, keys=(gap.from_key, gap.to_key), reason=gap.reason)
+                entry = replace(entry, note=str(gap.occurrence), complete=complete)
+                entry.number = self._next_number
+                if not await self._write_note([*self._noted, entry], self._owed):
+                    return
+                self._noted = [*self._noted, entry]
+                self._next_number = self._applied = entry.number + 1
+                self._left_facts -= {
+                    name
+                    for name, (through, part) in self._left_gaps().items()
+                    if through <= complete and not part.beyond([gap])
+                }
 
     def _left_gaps(self) -> dict[str, tuple[int, events.Gap]]:
         """The gaps that only this process knows and its journal can keep, by name, and up to
@@ -2304,23 +2306,13 @@ class LiveHub:
         found = {}
         for name, gap in events.gaps_among(_texts(facts)).items():
             shard = self._shards.get(gap.shard)
-            # The others are left to a capture that has their partition, shard and symbols.
+            # The others are left to a capture that has their partition, shard and symbols. The
+            # journal names no symbols. If the shard has more now, the gap is one of all of
+            # them after a crash: too much is declared then, and not too little.
             if gap.partition in self._lanes and shard is not None:
                 if not gap.beyond([replace(gap, symbols=shard.spec.symbols)]):
                     found[name] = facts[name][0], gap
         return found
-
-    def _is_noted(self, gap: events.Gap) -> bool:
-        """Whether the note has a gap already: a longer one, or from a capture that ended
-        right after it was written."""
-        noted = []
-        for entry in self._noted:
-            if (entry.partition, entry.shard) == (gap.partition, gap.shard):
-                each = self._gap(entry)
-                if entry.number < self._lanes[gap.partition].begun:  # See _what_counts.
-                    each = replace(each, to_key=min(each.to_key, entry.complete))
-                noted.append(each)
-        return not gap.beyond(noted)
 
     async def _write_note(self, gaps: list[_Entry], owed: list[_Entry]) -> bool:
         """Writes the note of the journal, in fewer words if there is not enough

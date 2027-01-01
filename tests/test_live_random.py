@@ -13,8 +13,8 @@ other and crash. Whatever happens, these rules hold for the gaps in the table:
    there once if it has an identity, and otherwise not more often than it was given.
 
 A gap for which neither the journal nor its note has room is known only to the process, until
-its next capture has begun. If the process ends or loses the partition before that, nobody
-knows of the gap.
+its next capture has begun and the note has room. If the process ends or loses the partition
+before that, nobody knows of the gap.
 
 They are checked with what the source has and says, what each capture has published, and the
 table. What a capture knows of itself does not count.
@@ -49,7 +49,8 @@ from live_support import (
 from perper import LocalBackend
 from perper.errors import ConflictingContentError, FencedError, StorageError
 from perper.live import LiveConfig, LiveRows
-from perper.live.journal import Journal
+from perper.live.hub import LiveHub
+from perper.live.journal import Journal, JournalFull
 from perper.live.link import LinkLost
 
 LAYOUTS = (
@@ -167,13 +168,58 @@ FOUND = {
                 "own",
                 [
                     ("progress", "a", 31),
-                    ("no room", "a", 16, 20),
+                    ("no room", "a", 16, 20, False),
                     ("progress", "a", 50),
                     ("progress", "b", 50),
                     ("publish",),
                 ],
                 None,
             ),
+        ],
+    ),
+    # The note has the longer gap from before the keys of the shorter one were published.
+    "noted before others published": (
+        ({"a": ["x"]}, ()),
+        {"a": {"x": [10, 13, 40]}},
+        [
+            (
+                "own",
+                [("row", "a", "x", 10), ("progress", "a", 11), ("publish",)]
+                + [("noted", "a", 13, 30)],
+                0,
+            ),
+            (
+                "other",
+                [("row", "a", "x", 10), ("row", "a", "x", 13), ("progress", "a", 20)]
+                + [("publish",)],
+                None,
+            ),
+            ("own", [("no room", "a", 13, 14, False)], 0),
+            ("own", [("progress", "a", 45), ("publish",)], None),
+        ],
+    ),
+    # What is left of the second gap has another name once the first one is noted.
+    "published in part while another is noted": (
+        ({"a": ["x"], "b": ["x"]}, ()),
+        {"a": {"x": [10, 65]}, "b": {"x": [10]}},
+        [
+            (
+                "own",
+                [
+                    ("row", "a", "x", 10),
+                    ("row", "b", "x", 10),
+                    ("progress", "a", 71),
+                    ("progress", "b", 49),
+                    ("publish",),
+                    ("no room", "a", 50, 55, True),
+                    ("no room", "a", 57, 70, True),
+                    ("progress", "b", 60),
+                    ("room", True),
+                    ("progress", "a", 71),
+                ],
+                None,
+            ),
+            ("own", [("progress", "a", 75), ("progress", "b", 75), ("publish",)], None),
         ],
     ),
 }
@@ -184,6 +230,7 @@ def make_plan(seed):
     take turns. Every connection begins somewhere behind the one before it with the same
     journal, and goes on without leaving anything out that it does not report right after."""
     chance, more = random.Random(seed), random.Random(f"no room {seed}")
+    fewer = random.Random(f"fewer keys {seed}")
     layout, identity = chance.choice(LAYOUTS), chance.choice([(), ("seq",)])
     source = {
         shard: {p: [k for k in range(1, 1000) if chance.random() < 0.12] for p in partitions}
@@ -248,7 +295,7 @@ def make_plan(seed):
                     if more.random() < 0.5:
                         to = more.randint(at[journal][other], at[journal][shard])
                         steps += [*advance(journal, other, to, True), ("publish",)]
-                steps.append(("no room", shard, first, last_gap[shard]))
+                steps.append(("no room", shard, first, last_gap[shard], False))
                 # Then the source says once more how far it is.
                 steps.append(("progress", shard, at[journal][shard]))
                 for other in others:
@@ -259,6 +306,10 @@ def make_plan(seed):
         if any(what == "no room" for what, *_ in steps):
             crash = more.choice([None, more.randint(1, 60)])
         captures.append((journal, steps, crash))
+        if fewer.random() < 0.15:
+            captures += note_says_more(fewer, layout, at, advance)
+        if fewer.random() < 0.3 and len(layout) == 2:
+            captures.append(part_is_published(fewer, at, advance))
     last = [*{journal: 0 for journal, *_ in captures}]
     chance.shuffle(last)
     for journal in last:
@@ -266,6 +317,45 @@ def make_plan(seed):
         steps = [step for shard in layout for step in advance(journal, shard, end, True)]
         captures.append((journal, [*steps, ("publish",)], None))
     return (layout, identity), source, captures
+
+
+def note_says_more(chance, layout, at, advance):
+    """The note has a gap of keys that are not published. Then somebody else publishes some of
+    them, and the source says of a few of these that they are lost. The note has them already,
+    but from before they were published."""
+    shard = chance.choice([*layout])
+    first = at["own"][shard] + chance.randint(1, 3)
+    last = at["own"][shard] = first + chance.randint(3, 15)
+    there, steps = chance.randint(first, last), []
+    for each in layout:  # It can be further already.
+        steps += advance("other", each, max(there, at["other"][each]), True)
+    low = chance.randint(first, there)
+    again = ("no room", shard, low, chance.randint(low, there), False)
+    return [
+        ("own", [("noted", shard, first, last)], 0),
+        ("other", [*steps, ("publish",)], None),
+        ("own", [again], chance.choice([0, 0, None])),
+    ]
+
+
+def part_is_published(chance, at, advance):
+    """Two captures end without room, and the one after them has none either at first. While
+    it notes one of the two gaps, the first keys of the other one are published, as far as
+    the other shard is."""
+    behind, ahead = chance.sample([*at["own"]], 2)
+    start = max(at["own"].values())
+    first = start + chance.randint(1, 3)
+    last = first + chance.randint(0, 4)
+    later = last + chance.randint(2, 4)
+    end = later + chance.randint(2, 15)
+    keys = {*range(first, last + 1), *range(later, end + 1)}
+    steps = advance("own", ahead, end + chance.randint(0, 5), True, without=keys)
+    steps += [*advance("own", behind, start, True), ("publish",)]
+    steps.append(("no room", ahead, first, last, True))
+    steps.append(("no room", ahead, later, end, True))
+    steps += advance("own", behind, chance.randint(later, end), True)
+    steps += [("room", chance.random() < 0.7), ("progress", ahead, at["own"][ahead])]
+    return "own", steps, None
 
 
 class Crash:
@@ -333,6 +423,41 @@ def crash_in_journal(crash):
         setattr(Journal, name, stopped)
 
 
+class Room:
+    """Whether the note has room for more gaps. It tells when a capture has noted what those
+    before it could not."""
+
+    def __init__(self, tell):
+        self.is_full = self.waits = False
+        #: Publishes what is complete while the next gap is noted.
+        self.publishes = False
+        #: Ends the process as soon as everything is noted.
+        self.crashes = False
+        write_note, note_left = LiveHub._write_note, LiveHub._note_left
+
+        async def write(hub, gaps, owed):
+            is_new = len(gaps) > len(hub._noted)
+            if is_new and self.is_full:
+                return False
+            is_written = await write_note(hub, gaps, owed)
+            if is_new and self.publishes:
+                self.publishes = False
+                doing = asyncio.ensure_future(hub._publish_now())
+                # After the publication it waits until the note is written.
+                await until(lambda: hub._writing._waiters or doing.done())
+            return is_written
+
+        async def note(hub):
+            await note_left(hub)
+            if self.waits and not self.is_full:
+                self.waits = False
+                tell("remembers")
+                if self.crashes:
+                    os._exit(7)
+
+        LiveHub._write_note, LiveHub._note_left = write, note
+
+
 def open_dataset(path, kind, journal):
     layout, identity = kind
     worker = LiveOnly.with_wire(live_shards=shards(**layout), identity=identity)
@@ -351,13 +476,17 @@ async def take_over(publisher, partition):
     await publisher.publish([], {name: json.dumps(held)}, expected={name: snapshot.facts[name]})
 
 
+def no_room(records, state):
+    raise JournalFull("there is no room for a record")
+
+
 async def capture(path, kind, journal, steps, moment, tell):
     """One process. It tells what each version has, when a step begins and when it is safe,
     and who has lost a partition."""
     wire, dataset = open_dataset(path, kind, journal)
     tell_version = partial(tell_what_is_there, dataset, kind[0]["a"], tell)
     await tell_version()
-    crash = Crash(moment)
+    crash, room = Crash(moment), Room(tell)
     crash_in_journal(crash)
 
     async def begin():
@@ -389,15 +518,18 @@ async def capture(path, kind, journal, steps, moment, tell):
                 watched.competitors.append(lose)
         elif what == "no room":
             # Neither in the journal nor in the table. The next capture of this process goes on.
-            watched.answers, (shard, *keys) = False, step
+            watched.answers, room.is_full, (shard, *keys, stays_full) = False, True, step
             refused = leave_no_room(hub)
             wire.send(lambda context, keys=keys: context.report_gap(*keys), shard=shard)
             await until(lambda refused=refused, is_over=is_over: refused or is_over.done())
             await end()
             tell("is safe", number)
             tell("ends")
+            room.is_full, room.waits = stays_full, True
             lease, watched, hub, is_idle, is_over = await begin()
-            tell("remembers")
+            continue
+        elif what == "room":
+            room.is_full, room.publishes, [room.crashes] = False, True, step
             continue
         elif what in ("publish", "unanswered"):
             watched.answers, watched.makes_one = what == "publish", step == [True]
@@ -406,7 +538,7 @@ async def capture(path, kind, journal, steps, moment, tell):
             doing.cancel()
         else:
             shard, *step = step
-            applied = hub._applied
+            applied, append = hub._applied, hub._journal.append
             if what in ("row", "large"):
                 partition, key = step
                 # With longer ones the journal begins its segments more often.
@@ -416,8 +548,11 @@ async def capture(path, kind, journal, steps, moment, tell):
             elif what == "progress":
                 wire.send(progress(*step), shard=shard)
             else:
+                if what == "noted":
+                    hub._journal.append = no_room
                 wire.send(lambda context, keys=step: context.report_gap(*keys), shard=shard)
             await until(lambda n=applied: hub._applied > n and is_idle() or is_over.done())
+            hub._journal.append = append
         if is_over.done():
             break
         tell("is safe", number)
@@ -512,7 +647,7 @@ class Connection:
 
     def take(self, accounts, journal, there, is_safe, kind, *step):
         """``accounts`` and the keys in the table are those of its partitions."""
-        if kind in ("gap", "no room"):
+        if kind in ("gap", "noted", "no room"):
             keys = {*range(step[0], step[1] + 1)}
             for partition, account in accounts.items():
                 late = {key for key in keys if key <= max(there[partition], default=0)}
@@ -593,7 +728,7 @@ def run_plan(path, kind, source, captures):
                     partition, key = rest  # A capture may not know yet that it has lost it.
                     accounts[shard][partition].given[key] += 1
                 own = {p: account for p, account in accounts[shard].items() if p not in lost}
-                if step in ("gap", "no room") and event == "begins":
+                if step in ("gap", "noted", "no room") and event == "begins":
                     # It counts as of published keys if the capture does not know yet.
                     for partition in lost & accounts[shard].keys() - {*what[1]}:
                         account = accounts[shard][partition]
@@ -650,7 +785,7 @@ def main(path, first, count=1):
         shutil.rmtree(place)
 
 
-@pytest.mark.parametrize("plans", [*FOUND, *((first, 20) for first in range(0, 120, 20))], ids=str)
+@pytest.mark.parametrize("plans", [*FOUND, *((first, 10) for first in range(0, 120, 10))], ids=str)
 def test_what_is_missing_is_declared_and_nothing_else(tmp_path, plans):
     """Each capture is a process of its own. They are copies of one that has not computed
     anything, so no other thread of it has a lock, as one of this process may have."""
@@ -658,7 +793,8 @@ def test_what_is_missing_is_declared_and_nothing_else(tmp_path, plans):
     done = subprocess.run(
         [sys.executable, __file__, str(tmp_path), *which],
         cwd=Path(__file__).parent,
-        env={**os.environ, "OPENBLAS_NUM_THREADS": "1"},
+        # What is in a set has the same order in each run.
+        env={**os.environ, "OPENBLAS_NUM_THREADS": "1", "PYTHONHASHSEED": "0"},
         capture_output=True,
         text=True,
         timeout=300,
