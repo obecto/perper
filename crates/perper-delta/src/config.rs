@@ -40,7 +40,8 @@ pub struct StorageConfig {
     pub access_scope: String,
     /// The local directory for cached immutable objects.
     pub cache_dir: PathBuf,
-    /// The size the cache is trimmed to. Unlimited when absent.
+    /// The size the cache is trimmed to. Unlimited when absent. Every further
+    /// process that adds to the same directory can exceed it by a fiftieth.
     pub cache_max_bytes: Option<u64>,
     /// How long the files of an open snapshot stay protected after its process
     /// died. Leases are renewed three times within this time. At least four

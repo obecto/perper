@@ -1059,6 +1059,11 @@ attempts can repeat physical work. External actions of the client remain its own
 - **Cache.** Reading loads the necessary objects or parts of them. The key includes the storage, the
   scope of access, the table and the immutable identity of the object. A partly downloaded file is
   never offered as finished. Removing the local cache does not change the results.
+  With `cache_max_bytes`, the least recently used copies are deleted. A process looks at all copies
+  in the folder when it stores its first one there, and again each time it has added a fiftieth of
+  the limit. If the copies exceed 98% of the limit then, it deletes down to that, or only down to the
+  limit if the next copy to delete is a big one. So one process keeps the limit, and each further one
+  that stores in the same folder at the same time can exceed it by at most a fiftieth.
 - **Retention.** [Reading old versions](https://docs.delta.io/delta-batch/#data-retention) needs
   both the files that belong to them and enough of the log. For a long read or an experiment that
   must be repeated, the version and the dependent objects are protected for the time needed (§5.5).

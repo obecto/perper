@@ -1,9 +1,10 @@
 //! The local cache of immutable objects (spec §5.3).
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Seek as _, Write as _};
 use std::path::{Path as LocalPath, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
 use bytes::Bytes;
@@ -63,6 +64,19 @@ impl CacheKey<'_> {
 /// the name of the copy. All storages of the process share it, because every
 /// dataset opens its own. It is never written down: a new process starts anew.
 static DOWNLOADED: LazyLock<Mutex<Receipts<Digest>>> = LazyLock::new(Mutex::default);
+
+/// A process looks at all copies again after it has added this part of the limit
+/// of a folder. So every further process can take a folder over its limit by one
+/// such part, and a look costs the same for each new copy, however many there are.
+const PARTS_OF_LIMIT: u64 = 50;
+
+/// How many bytes may be added to a folder before the next look at all copies
+/// there, by the process, the folder and its limit. All storages of the process
+/// share it, because every dataset opens its own. A forked process does not know
+/// what the other one adds, so it begins anew.
+type Rooms = HashMap<(u32, PathBuf, u64), Arc<Mutex<u64>>>;
+
+static ROOMS: LazyLock<Mutex<Rooms>> = LazyLock::new(Mutex::default);
 
 /// What to do with a Parquet file whose SHA-256 the table log does not record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,7 +249,7 @@ impl FileCache {
             Err(error) => return Err(Error::local(target)(error.error)),
         }
         if let Some(max_bytes) = self.max_bytes {
-            self.evict_to(max_bytes)?;
+            self.make_room(max_bytes, bytes.len() as u64)?;
         }
         Ok(file)
     }
@@ -271,12 +285,36 @@ impl FileCache {
         }
     }
 
+    /// Keeps the folder within its limit after a copy of `added` bytes. Copies
+    /// that are replaced or deleted count as if they were still there, until the
+    /// next look.
+    fn make_room(&self, max_bytes: u64, added: u64) -> Result<()> {
+        let key = (std::process::id(), self.directory.clone(), max_bytes);
+        let room = Arc::clone(lock(&ROOMS).entry(key).or_default());
+        // Held during the look: who waits finds the room that it has made.
+        let mut room = lock(&room);
+        if added > *room {
+            let part = max_bytes / PARTS_OF_LIMIT;
+            let left = self.evict(max_bytes, part)?;
+            *room = part.min(max_bytes - left);
+        } else {
+            *room -= added;
+        }
+        Ok(())
+    }
+
     /// Deletes the least recently used copies until at most `max_bytes` stay.
     pub fn evict_to(&self, max_bytes: u64) -> Result<()> {
+        self.evict(max_bytes, 0).map(drop)
+    }
+
+    /// The same, and then goes on to free `spare` bytes below the limit, but not
+    /// more: a big copy that fits into the limit stays. Returns what is left.
+    fn evict(&self, max_bytes: u64, spare: u64) -> Result<u64> {
         let listed = match fs::read_dir(&self.directory) {
             Ok(listed) => listed,
             // Somebody deleted the whole cache, so nothing is left to evict.
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(Error::local(&self.directory)(error)),
         };
         let mut entries: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
@@ -298,14 +336,15 @@ impl FileCache {
         }
         entries.sort();
         let mut total: u64 = entries.iter().map(|(_, size, _)| size).sum();
+        let wanted = max_bytes - spare;
         for (_, size, path) in entries {
-            if total <= max_bytes {
+            if total <= wanted || (total <= max_bytes && total - size < wanted) {
                 break;
             }
             remove_if_present(&path)?;
             total -= size;
         }
-        Ok(())
+        Ok(total)
     }
 }
 
@@ -461,6 +500,96 @@ mod tests {
         // Somebody may delete the whole directory at any time.
         fs::remove_dir_all(directory.path()).unwrap();
         cache.evict_to(0).unwrap();
+    }
+
+    /// How many bytes the copies have, and whether somebody has looked at all of
+    /// them since the last call. A look always deletes the mark first: it is the
+    /// oldest file there, and bigger than any limit.
+    fn bytes_and_look(cache: &FileCache) -> (u64, bool) {
+        let mark = cache.directory.join("mark");
+        let was_looked = !mark.exists();
+        let file = File::create(&mark).unwrap();
+        file.set_len(1 << 40).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        let copies = fs::read_dir(&cache.directory).unwrap();
+        let sizes = copies.map(|copy| copy.unwrap().metadata().unwrap().len());
+        (sizes.sum::<u64>() - (1 << 40), was_looked)
+    }
+
+    fn add(cache: &FileCache, id: &str, size: u64) {
+        let target = cache.directory.join(key("a", id).file_name());
+        let bytes = Bytes::from(vec![0; usize::try_from(size).unwrap()]);
+        cache.store(&target, &bytes).unwrap();
+    }
+
+    #[test]
+    fn the_folder_is_looked_at_once_for_a_part_of_the_limit() {
+        const SIZE: u64 = 10;
+        const PART: u64 = 5 * SIZE;
+        const MAX: u64 = PARTS_OF_LIMIT * PART;
+        let directory = tempfile::tempdir().unwrap();
+        let mut looks = 0;
+        for copy in 0..3 * MAX / SIZE {
+            // Every dataset opens its own.
+            let cache = FileCache::open(directory.path(), Some(MAX)).unwrap();
+            if copy == 0 {
+                bytes_and_look(&cache);
+            }
+            add(&cache, &format!("{copy}"), SIZE);
+            let (bytes, was_looked) = bytes_and_look(&cache);
+            looks += u64::from(was_looked);
+            assert!(bytes <= MAX, "{bytes} bytes after {copy}");
+            assert!(bytes >= (MAX - PART).min((copy + 1) * SIZE), "{bytes}");
+        }
+        // The copy that leads to the look is the sixth one.
+        assert_eq!(looks, (3 * MAX / SIZE).div_ceil(PART / SIZE + 1));
+    }
+
+    /// Another process only leaves its copies in the folder.
+    #[test]
+    fn what_another_process_adds_is_noticed_after_a_part_of_the_limit() {
+        const PART: u64 = 100;
+        const MAX: u64 = PARTS_OF_LIMIT * PART;
+        let directory = tempfile::tempdir().unwrap();
+        let cache = FileCache::open(directory.path(), Some(MAX)).unwrap();
+        add(&cache, "first", 1);
+        // It has filled the folder, which was empty a moment ago.
+        fs::write(cache.directory.join("other"), vec![0_u8; MAX as usize]).unwrap();
+        for copy in 0..PART / 10 {
+            add(&cache, &format!("{copy}"), 10);
+            assert!(bytes_and_look(&cache).0 <= MAX + PART + 1);
+        }
+        add(&cache, "last", 10);
+        assert!(bytes_and_look(&cache).0 <= MAX);
+    }
+
+    #[test]
+    fn a_big_copy_stays_as_long_as_it_fits() {
+        const MAX: u64 = 1000;
+        let sizes = |limit, added: &[u64]| {
+            let directory = tempfile::tempdir().unwrap();
+            let cache = FileCache::open(directory.path(), Some(limit)).unwrap();
+            for (size, id) in added.iter().zip(["a", "b", "c"]) {
+                add(&cache, id, *size);
+                // So that the next one is newer on every file system.
+                let copy = cache.directory.join(key("a", id).file_name());
+                if let Ok(copy) = File::options().write(true).open(copy) {
+                    let age = std::time::Duration::from_secs(1000 - id.as_bytes()[0] as u64);
+                    copy.set_modified(SystemTime::now() - age).unwrap();
+                }
+            }
+            let copies = fs::read_dir(&cache.directory).unwrap();
+            let sizes = copies.map(|copy| copy.unwrap().metadata().unwrap().len());
+            let mut sizes: Vec<_> = sizes.collect();
+            sizes.sort_unstable();
+            sizes
+        };
+        assert_eq!(sizes(MAX, &[999]), [999]);
+        assert_eq!(sizes(MAX, &[300, 499, 500]), [499, 500]);
+        assert_eq!(sizes(MAX, &[10, 20, 985]), [985]);
+        // Without room for them, no copy stays.
+        assert_eq!(sizes(MAX, &[1001]), [0; 0]);
+        assert_eq!(sizes(0, &[1, 2, 3]), [0; 0]);
     }
 
     #[test]
