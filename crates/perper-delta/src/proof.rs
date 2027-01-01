@@ -10,7 +10,7 @@
 //! physical partitions have exchanged rows of the same part, and their
 //! statistics still match, this is not noticed: the part has the same rows.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use arrow::array::RecordBatch;
 
@@ -23,6 +23,10 @@ use crate::rows::RowSetDigest;
 use crate::service::Part;
 use crate::table::Snapshot;
 
+/// What files hold of the published parts, by path: the index of a part among
+/// the coverage records of the version, and the sum of its rows in the file.
+pub(crate) type PartContents = HashMap<String, Vec<(usize, RowSetDigest)>>;
+
 impl<K: DurableKey> Snapshot<K> {
     /// Checks that these are the published rows of active files that have no
     /// SHA-256 in the log. Whoever gives such rows a digest has to call this
@@ -33,21 +37,24 @@ impl<K: DurableKey> Snapshot<K> {
     /// row can be in both. A part that is in the given files alone costs no
     /// reading. If a part does not match, the error names all files without a
     /// SHA-256 that can have rows of it, since any of them can be the damaged one.
-    pub(crate) async fn prove_rows(&self, files: &[(&DataFile<K>, RecordBatch)]) -> Result<()> {
+    ///
+    /// `known` starts empty and belongs to one version. It spares a run with many
+    /// proofs from reading the other files again for each of them. The given rows
+    /// are always proven themselves, whatever was known of their files.
+    pub(crate) async fn prove_rows(
+        &self,
+        files: &[(&DataFile<K>, RecordBatch)],
+        known: &mut PartContents,
+    ) -> Result<()> {
         if files.is_empty() {
             return Ok(());
         }
-        let schema = self.schema();
         let published = || self.coverage_records().iter().map(|record| &record.part);
-        let mut digests = PartDigests::new(published());
+        let mut found = vec![RowSetDigest::default(); published().count()];
         for (file, rows) in files {
-            check_statistics(file, schema, [Ok(rows.clone())])?;
-            if digests.add(schema, rows)?.len() != rows.num_rows() {
-                return Err(Error::corrupt(
-                    &file.path,
-                    "it holds rows that no published part covers",
-                ));
-            }
+            let content = self.part_content(file, [Ok(rows.clone())])?;
+            merge_parts(&mut found, &content);
+            known.insert(file.path.clone(), content);
         }
 
         let given: BTreeSet<&str> = files.iter().map(|(file, _)| file.path.as_str()).collect();
@@ -60,29 +67,33 @@ impl<K: DurableKey> Snapshot<K> {
         };
         // The given files can have lost all rows of a part, so their statistics
         // tell which parts to look at, not their rows.
-        let (parts, found): (Vec<&Part<K>>, Vec<RowSetDigest>) = published()
-            .zip(digests.finish())
-            .filter(|(part, _)| files.iter().any(|(file, _)| holds(file, part)))
-            .filter(|(part, found)| {
-                *found != self.recorded_content(part) || others.iter().any(|file| holds(file, part))
+        let parts: Vec<(usize, &Part<K>)> = published()
+            .enumerate()
+            .filter(|(_, part)| files.iter().any(|(file, _)| holds(file, part)))
+            .filter(|(index, part)| {
+                found[*index] != self.recorded_content(part)
+                    || others.iter().any(|file| holds(file, part))
             })
-            .unzip();
+            .collect();
 
-        let mut elsewhere = PartDigests::new(parts.iter().copied());
         for file in others {
-            if !parts.iter().any(|part| holds(file, part)) {
+            if !parts.iter().any(|(_, part)| holds(file, part)) {
+                continue;
+            }
+            if let Some(content) = known.get(&file.path) {
+                merge_parts(&mut found, content);
                 continue;
             }
             // A copy of it in the cache would be as unproven as the object.
             let local = self.fetch_data(file, Unrecorded::Download).await?;
-            for batch in open_data(local, &file.path, schema)? {
-                let batch = batch.map_err(|error| Error::corrupt(&file.path, error))?;
-                elsewhere.add(schema, &batch)?;
-            }
+            let batches = open_data(local, &file.path, self.schema())?
+                .map(|batch| batch.map_err(|error| Error::corrupt(&file.path, error)));
+            let content = self.part_content(file, batches)?;
+            merge_parts(&mut found, &content);
+            known.insert(file.path.clone(), content);
         }
-        for ((part, mut found), rest) in parts.into_iter().zip(found).zip(elsewhere.finish()) {
-            found.merge(&rest);
-            let expected = self.recorded_content(part);
+        for (index, part) in parts {
+            let (found, expected) = (found[index], self.recorded_content(part));
             if found != expected {
                 let suspects: Vec<&str> = active()
                     .filter(|file| file.sha256.is_none() && holds(file, part))
@@ -98,5 +109,48 @@ impl<K: DurableKey> Snapshot<K> {
             }
         }
         Ok(())
+    }
+
+    /// What a file holds of every published part. Parts without rows are left
+    /// out. The rows of a file without a SHA-256 must also match its statistics:
+    /// readers trust them, and a row outside of them would not be found.
+    fn part_content(
+        &self,
+        file: &DataFile<K>,
+        batches: impl IntoIterator<Item = Result<RecordBatch>>,
+    ) -> Result<Vec<(usize, RowSetDigest)>> {
+        let schema = self.schema();
+        let parts = self.coverage_records().iter().map(|record| &record.part);
+        let mut digests = PartDigests::new(parts);
+        let mut is_covered = true;
+        let batches =
+            batches
+                .into_iter()
+                .map(|batch: Result<RecordBatch>| -> Result<RecordBatch> {
+                    let batch = batch?;
+                    is_covered &= digests.add(schema, &batch)?.len() == batch.num_rows();
+                    Ok(batch)
+                });
+        if file.sha256.is_none() {
+            check_statistics(file, schema, batches)?;
+        } else {
+            for batch in batches {
+                batch?;
+            }
+        }
+        if !is_covered {
+            return Err(Error::corrupt(
+                &file.path,
+                "it holds rows that no published part covers",
+            ));
+        }
+        let digests = digests.finish().into_iter().enumerate();
+        Ok(digests.filter(|(_, digest)| digest.rows() > 0).collect())
+    }
+}
+
+fn merge_parts(found: &mut [RowSetDigest], content: &[(usize, RowSetDigest)]) {
+    for (index, digest) in content {
+        found[*index].merge(digest);
     }
 }

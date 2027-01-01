@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use parquet::arrow::ArrowWriter;
@@ -20,6 +21,7 @@ use perper_delta::revision::{Correction, Revision};
 use perper_delta::terms::Terms;
 use perper_delta::writer::WriterOptions;
 use perper_delta::{Error, Result};
+use tokio::sync::Notify;
 
 use crate::common::*;
 
@@ -166,6 +168,14 @@ fn other_key(batch: &RecordBatch) -> RecordBatch {
     *keys.last_mut().unwrap() += 1;
     let mut columns = batch.columns().to_vec();
     columns[0] = std::sync::Arc::new(arrow::array::Int64Array::from(keys));
+    RecordBatch::try_new(batch.schema(), columns).unwrap()
+}
+
+/// The rows that belong to other keys, in the place of the own ones.
+fn rows_of(batch: &RecordBatch, keys: impl IntoIterator<Item = i64>) -> RecordBatch {
+    let values = rows(keys.into_iter().map(|key| (key, key as f64 / 2.0)));
+    let mut columns = batch.columns().to_vec();
+    columns[..2].clone_from_slice(values.columns());
     RecordBatch::try_new(batch.schema(), columns).unwrap()
 }
 
@@ -422,14 +432,9 @@ async fn a_part_that_is_lost_behind_repeated_rows_is_noticed() {
 
     // The number of rows and the first and last key stay the same.
     let repeat = |batch: &RecordBatch| {
-        let values = rows(keys_of(batch).into_iter().map(|key| {
-            let lost = (10..=14).contains(&key);
-            let key = if lost { key - 5 } else { key };
-            (key, key as f64 / 2.0)
-        }));
-        let mut columns = batch.columns().to_vec();
-        columns[..2].clone_from_slice(values.columns());
-        RecordBatch::try_new(batch.schema(), columns).unwrap()
+        let keys = keys_of(batch).into_iter();
+        let lost = |key: i64| (10..=14).contains(&key);
+        rows_of(batch, keys.map(|key| if lost(key) { key - 5 } else { key }))
     };
     assert_refused(&world, &mut publisher, &damaged, &[&damaged], repeat).await;
 
@@ -471,11 +476,110 @@ async fn a_file_that_is_no_parquet_file_any_more_is_named() {
     assert!(report.optimize.version.is_some());
     let files = publisher.snapshot().files();
     assert_eq!(files.len(), 2);
+    assert!(files.iter().any(|(file, _)| file.path == b));
     for (file, _) in files {
         assert_eq!(file.sha256.is_none(), file.path == b, "{}", file.path);
     }
     let all = read(&world.storage, &definition("A"), "p", (0, 29), None).await;
     assert_eq!(all, keyed(0..=29));
+}
+
+/// Two files have exchanged rows of the part that they share, and only one of
+/// them is merged. The part is complete, but a reader of key 1 would not open
+/// the other file, because its statistics begin at 2.
+#[tokio::test]
+async fn a_row_that_moved_out_of_the_statistics_of_another_file_is_noticed() {
+    let world = World::new();
+    let mut publisher = world.publisher(&definition("A")).await;
+    let (a, b) = (Some("a"), Some("b"));
+    let shared = [("p", a, (0, 1)), ("p", b, (2, 3)), ("p", a, (4, 4))];
+    add(&world, &mut publisher, &shared).await;
+    add(&world, &mut publisher, &[("p", a, (20, 29))]).await;
+    let mut publisher = forget_digests(&world, |_| true).await;
+    let [merged, other, _] = <[String; 3]>::try_from(paths(&publisher)).unwrap();
+    damage(&world, &merged, |batch| {
+        assert_eq!(keys_of(batch), [0, 1, 4]);
+        rows_of(batch, [0, 2, 4])
+    });
+    damage(&world, &other, |batch| {
+        assert_eq!(keys_of(batch), [2, 3]);
+        rows_of(batch, [1, 3])
+    });
+    assert_names(&world, &mut publisher, &[&other]).await;
+}
+
+/// Two parts with a file in each of the physical partitions, without a digest.
+async fn split_parts(world: &World, places: &[&str]) -> Publisher<i64> {
+    let mut publisher = world.publisher(&definition("A")).await;
+    for part in [0, 1] {
+        let parts: Vec<Rows<'_>> = (part * places.len() as i64..)
+            .zip(places)
+            .map(|(at, place)| ("p", Some(*place), (at * 10, at * 10 + 9)))
+            .collect();
+        add(world, &mut publisher, &parts).await;
+    }
+    forget_digests(world, |_| true).await
+}
+
+fn plan(publisher: &Publisher<i64>) -> OptimizePlan {
+    let config = MaintenanceConfig {
+        min_small_files: 2,
+        ..MaintenanceConfig::default()
+    };
+    OptimizePlan::new(publisher.snapshot(), &PublishConfig::default(), &config, 0)
+}
+
+/// Every proof needs all files. Each is read once to prove others, and once
+/// more if it is merged after that.
+#[tokio::test]
+async fn many_merges_read_no_file_more_than_twice() {
+    let world = World::new();
+    let publisher = split_parts(&world, &["a", "b", "c", "d"]).await;
+    let _ = fs::remove_dir_all(world.directory.path().join("cache"));
+    world.take_requests();
+    let id = attempt(&publisher, 1000);
+    let plan = plan(&publisher);
+    let prepared = publisher.snapshot().prepare_optimize(&plan, id).await;
+    let _ = prepared.unwrap();
+    let requests = world.take_requests();
+    let count = |path: &String| {
+        let reads = requests.iter().filter(|one| one.starts_with("GET "));
+        reads.filter(|one| one.ends_with(path.as_str())).count()
+    };
+    let mut counts: Vec<_> = paths(&publisher).iter().map(count).collect();
+    counts.sort_unstable();
+    // The files of the first merge are not needed again.
+    assert_eq!(counts, [1, 1, 2, 2, 2, 2, 2, 2]);
+}
+
+/// A file is intact when it is read to prove another one, and damaged when it
+/// is merged itself.
+#[tokio::test]
+async fn merged_rows_are_proven_whatever_was_known_of_their_file() {
+    let world = World::new();
+    let publisher = split_parts(&world, &["a", "b"]).await;
+    let [a, b, ..] = <[String; 4]>::try_from(paths(&publisher)).unwrap();
+    let (reached, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let pause = Fault::Pause {
+        reached: Arc::clone(&reached),
+        go_on: Arc::clone(&go_on),
+    };
+    // The first merged file, when the second merge has not begun.
+    world.fault("/data/", pause);
+    let id = attempt(&publisher, 1000);
+    let plan = plan(&publisher);
+    let (prepared, ()) = during(publisher.snapshot().prepare_optimize(&plan, id), async {
+        reached.notified().await;
+        damage(&world, &b, other_value);
+        go_on.notify_one();
+    })
+    .await;
+    let error = prepared.unwrap_err();
+    let Error::Corrupt { path: named, .. } = &error else {
+        panic!("{error}");
+    };
+    assert_eq!(named.split(", ").count(), 2, "{error}");
+    assert!(named.contains(&a) && named.contains(&b), "{error}");
 }
 
 /// Merges the files of `p` in `a`, and checks which files are read for it.
@@ -513,13 +617,8 @@ async fn others_are_read_only_when_they_can_share_a_part_with_a_file_without_a_d
         // The copies of the files are gone, so every read is a request.
         let _ = fs::remove_dir_all(world.directory.path().join("cache"));
         world.take_requests();
-        let config = MaintenanceConfig {
-            min_small_files: 2,
-            ..MaintenanceConfig::default()
-        };
-        let publish = PublishConfig::default();
-        let plan = OptimizePlan::new(publisher.snapshot(), &publish, &config, 0);
         let id = attempt(&publisher, 1000);
+        let plan = plan(&publisher);
         let prepared = publisher.snapshot().prepare_optimize(&plan, id).await;
         let _ = prepared.unwrap();
         let requests = world.take_requests();

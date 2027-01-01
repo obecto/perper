@@ -26,6 +26,7 @@ use crate::files::{
     service_add,
 };
 use crate::lease::{Cleanup, Protected};
+use crate::proof::PartContents;
 use crate::publisher::Publisher;
 use crate::reader::sort_rows;
 use crate::rows::{RowSetDigest, select_rows};
@@ -374,11 +375,13 @@ impl<K: DurableKey> Snapshot<K> {
             )));
         }
         let mut merges = Vec::new();
+        let mut known = PartContents::new();
         for (group, state) in &plan.groups {
             for paths in &state.merges {
                 merges.push(match group {
                     FileGroup::Data(physical) => {
-                        self.merge_data(physical.as_deref(), paths, attempt).await?
+                        self.merge_data(physical.as_deref(), paths, attempt, &mut known)
+                            .await?
                     }
                     FileGroup::Service => self.merge_service(paths, attempt).await?,
                 });
@@ -392,6 +395,7 @@ impl<K: DurableKey> Snapshot<K> {
         physical: Option<&str>,
         paths: &[String],
         attempt: Attempt,
+        known: &mut PartContents,
     ) -> Result<PreparedMerge> {
         let schema = self.schema();
         let by_path: HashMap<&str, _> = self
@@ -415,7 +419,7 @@ impl<K: DurableKey> Snapshot<K> {
             replaced.push((path.clone(), file.size_bytes));
         }
         // The merged file gets a digest, which vouches for these rows for good.
-        self.prove_rows(&unproven).await?;
+        self.prove_rows(&unproven, known).await?;
         drop(unproven);
         let rows = sort_rows::<K>(&concat(&schema.data_file_schema(), &batches)?, schema)?;
         drop(batches);
