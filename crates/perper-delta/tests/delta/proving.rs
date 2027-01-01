@@ -465,7 +465,17 @@ async fn a_file_that_is_no_parquet_file_any_more_is_named() {
             fs::write(table(&world, &definition("A")).join(path), intact).unwrap();
         }
     }
-    assert_merged(&mut publisher, 2).await;
+
+    // `b` is not replaced, so it stays without a digest.
+    let report = maintain(&mut publisher).await.unwrap();
+    assert!(report.optimize.version.is_some());
+    let files = publisher.snapshot().files();
+    assert_eq!(files.len(), 2);
+    for (file, _) in files {
+        assert_eq!(file.sha256.is_none(), file.path == b, "{}", file.path);
+    }
+    let all = read(&world.storage, &definition("A"), "p", (0, 29), None).await;
+    assert_eq!(all, keyed(0..=29));
 }
 
 /// Merges the files of `p` in `a`, and checks which files are read for it.
