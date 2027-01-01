@@ -38,10 +38,12 @@ pub struct StorageConfig {
     /// The name of the access scope the credentials belong to. Local copies
     /// are never shared between scopes. This is a label, not a secret.
     pub access_scope: String,
-    /// The local directory for cached immutable objects.
+    /// The local directory for cached immutable objects. Its real path is taken
+    /// when the storage is opened.
     pub cache_dir: PathBuf,
     /// The size the cache is trimmed to. Unlimited when absent. Every further
-    /// process that adds to the same directory can exceed it by a fiftieth.
+    /// process that adds to the same directory can exceed it by a fiftieth, and
+    /// copies that are being stored at the moment can exceed it for that time.
     pub cache_max_bytes: Option<u64>,
     /// How long the files of an open snapshot stay protected after its process
     /// died. Leases are renewed three times within this time. At least four
