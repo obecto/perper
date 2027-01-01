@@ -977,8 +977,14 @@ checks the logical parts even when the files have been written successfully.
    identity (§3.1). Before publishing, coverage, input revisions and content are reconciled. The
    descriptions are compared, and the checksums over the logical records in the agreed order. In a
    retry, the compression, the number and the boundaries of the files can differ. Even then, the
-   covered part is recognized by its records and positions. Losing the worker after the part has
-   been accepted does not invalidate the checked files.
+   covered part is recognized by its records. Losing the worker after the part has been accepted
+   does not invalidate the checked files.
+
+   For keys that are already published, the versions of the inputs, the records and the artifacts
+   decide. If late records that were added to these keys are among the records, they must have come
+   from the same versions of the inputs too. The position of the source is stored with what was
+   published first, but it is not compared: two processes can read the same records from different
+   places, for example from an archive and from a live connection.
 2. When the coordinator changes, the new one publishes the next generation number and its own
    identifier in the table. The generation takes effect with a successful transaction. Every
    publication, the change included, checks the right to write and the coverage in version `v` and
@@ -988,9 +994,9 @@ checks the logical parts even when the files have been written successfully.
    read, the right to publish is checked, and only the uncovered remainder is prepared. With partial
    overlap, the files are divided or built again for this remainder. After a lost answer, the same
    check is made. An identical part that is already published counts as a success. After a new
-   division, the covered keys, the positions and the versions are compared, even if the identifiers
-   of the parts differ. Contradicting content is an error. After an unclear outcome, the
-   reconciliation is awaited before the interval affected is confirmed or assigned again.
+   division, the covered keys and the versions are compared, even if the identifiers of the parts
+   differ. Contradicting content is an error. After an unclear outcome, the reconciliation is awaited
+   before the interval affected is confirmed or assigned again.
 4. The [transaction number of the
    application](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#transaction-identifiers)
    can record the progress of the publisher. A single number does not show which intervals were
@@ -1059,6 +1065,17 @@ attempts can repeat physical work. External actions of the client remain its own
 - **Cache.** Reading loads the necessary objects or parts of them. The key includes the storage, the
   scope of access, the table and the immutable identity of the object. A partly downloaded file is
   never offered as finished. Removing the local cache does not change the results.
+  With `cache_max_bytes`, the least recently used copies are deleted. A process looks at all copies
+  in the folder when it stores its first one there, and again when a new copy does not fit into what
+  the last look has left for it: at most a fiftieth of the limit. A look aims at 98% of the limit, in
+  whole bytes, and stops between that and the limit if the next copy to delete is a big one. What is
+  left is counted for the real path of the folder, so links and relative paths lead to the same
+  count. A copy under another limit than the last one leads to a look too, and so does the next copy
+  after one without a limit or after a look that has failed. A process created with `fork` from one
+  that counts already looks after each of its copies.
+  So one process keeps the limit, and each further one that stores in the same folder can exceed it
+  by at most a fiftieth. This is for the same limit everywhere and for copies that are stored
+  completely: those that are being stored at the moment can exceed it for that time.
 - **Retention.** [Reading old versions](https://docs.delta.io/delta-batch/#data-retention) needs
   both the files that belong to them and enough of the log. For a long read or an experiment that
   must be repeated, the version and the dependent objects are protected for the time needed (§5.5).

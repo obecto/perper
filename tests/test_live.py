@@ -2842,8 +2842,13 @@ def keys_of(gaps):
 
 @pytest.mark.parametrize("poll_interval", [None, 0.02])
 def test_a_gap_that_goes_on_is_told_and_filled_in_parts(tmp_path, poll_interval):
-    """The same for who follows the live records and who follows the table."""
+    """The same for who follows the live records and who follows the table. What goes on has one
+    part or two, for each of them: the capture may publish before the source has come further."""
     worker = LiveOnly.with_wire()
+    lost = [*range(10, 30)]
+
+    def told(listener):
+        return [(gap.from_key, gap.to_key, gap.reason) for gap in listener.of(Gap)]
 
     async def main():
         dataset = live_dataset(tmp_path, worker)
@@ -2854,23 +2859,23 @@ def test_a_gap_that_goes_on_is_told_and_filled_in_parts(tmp_path, poll_interval)
         await listener.until(lambda l: l.of(Gap))
         worker.wire.send(report_gap(10, 29), progress(31))
         await until(lambda: published_through(dataset, 31))
-        await listener.until(lambda l: len(l.of(Gap)) == 2)
+        await listener.until(lambda l: len(keys_of(told(l))) >= len(lost))
+        assert keys_of(told(listener)) == keys_of(await open_gaps(dataset)) == lost
         gaps = listener.of(Gap)
-        assert [(gap.from_key, gap.to_key) for gap in gaps] == [(10, 19), (20, 29)]
-        assert gaps == await dataset.declared_gaps()
-        missing = {15: row(15), 25: row(25)}
+        assert told(listener)[0] == (10, 19, "source")
+        missing = {15: row(15), 20: row(20), 25: row(25)}
         for gap in gaps:
             chosen = [each for key, each in missing.items() if gap.from_key <= key <= gap.to_key]
             await dataset.fill_gap(gap, chosen)
         assert await dataset.declared_gaps() == []
-        assert await seqs(dataset) == [5, 15, 21, 25]
+        assert await seqs(dataset) == [5, 15, 20, 21, 25]
         # Again, and as one gap, as somebody with another list of them has it.
         by_hand = Gap("default", "default", 10, 29, (), "source")
         for gap in (*gaps, replace(gaps[0], to_key=29), by_hand):
             chosen = [each for key, each in missing.items() if gap.from_key <= key <= gap.to_key]
             await dataset.fill_gap(gap, chosen)
         assert await dataset.declared_gaps() == []
-        assert await seqs(dataset) == [5, 15, 21, 25]
+        assert await seqs(dataset) == [5, 15, 20, 21, 25]
         await listener.close()
         await writer.close()
 

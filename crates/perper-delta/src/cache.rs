@@ -1,9 +1,11 @@
 //! The local cache of immutable objects (spec §5.3).
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Seek as _, Write as _};
 use std::path::{Path as LocalPath, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
 use bytes::Bytes;
@@ -16,8 +18,8 @@ use tempfile::NamedTempFile;
 use crate::error::{Error, Result};
 use crate::storage::{Receipts, lock};
 
-/// How often a download starts again because somebody deleted the directory
-/// before there was a file in it.
+/// How often the directory is made again because somebody deleted it before it
+/// was used.
 const CREATE_ATTEMPTS: usize = 1000;
 
 /// The folder inside `cache_dir` that belongs to the cache. No name tells who
@@ -64,6 +66,54 @@ impl CacheKey<'_> {
 /// dataset opens its own. It is never written down: a new process starts anew.
 static DOWNLOADED: LazyLock<Mutex<Receipts<Digest>>> = LazyLock::new(Mutex::default);
 
+/// A process looks at all copies again after it has added this part of the limit
+/// of a folder. So every further process can take a folder over its limit by one
+/// such part, and a look costs the same for each new copy, however many there are.
+const PARTS_OF_LIMIT: u64 = 50;
+
+/// What may still be added to a folder before the next look at all copies there.
+#[derive(Debug, Default)]
+struct Room {
+    /// The limit of the last look. What is left says nothing about another one.
+    limit: u64,
+    left: u64,
+}
+
+/// The rooms of all folders, by their real paths. All storages of a process
+/// share them, because every dataset opens its own.
+#[derive(Debug)]
+struct Rooms {
+    /// The process that counts here, or 0 while none does.
+    owner: AtomicU32,
+    folders: Mutex<BTreeMap<PathBuf, Arc<Mutex<Room>>>>,
+}
+
+static ROOMS: Rooms = Rooms::new();
+
+impl Rooms {
+    const fn new() -> Self {
+        Self {
+            owner: AtomicU32::new(0),
+            folders: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// `None` in a process that was forked from the one that counts here. It
+    /// must not wait for a lock: a thread that it does not have may hold it.
+    fn of(&self, directory: &LocalPath) -> Option<Arc<Mutex<Room>>> {
+        let process = std::process::id();
+        let owner = &self.owner;
+        let found = owner.compare_exchange(0, process, Ordering::Relaxed, Ordering::Relaxed);
+        if found.is_err_and(|owner| owner != process) {
+            return None;
+        }
+        let mut folders = lock(&self.folders);
+        Some(Arc::clone(
+            folders.entry(directory.to_path_buf()).or_default(),
+        ))
+    }
+}
+
 /// What to do with a Parquet file whose SHA-256 the table log does not record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unrecorded {
@@ -105,7 +155,12 @@ impl FileCache {
                 directory.display()
             )));
         }
-        fs::create_dir_all(&directory).map_err(Error::local(&directory))?;
+        // The real path, so that the process counts once for a folder, however it
+        // is named, and stays there when its working directory changes.
+        let directory = while_deleted(&directory, || {
+            fs::create_dir_all(&directory)?;
+            fs::canonicalize(&directory)
+        })?;
         Ok(Self {
             directory,
             max_bytes,
@@ -234,9 +289,7 @@ impl FileCache {
             Err(error) if error.error.kind() == ErrorKind::NotFound => return Ok(file),
             Err(error) => return Err(Error::local(target)(error.error)),
         }
-        if let Some(max_bytes) = self.max_bytes {
-            self.evict_to(max_bytes)?;
-        }
+        self.make_room(&ROOMS, bytes.len() as u64)?;
         Ok(file)
     }
 
@@ -244,39 +297,56 @@ impl FileCache {
     /// second handle to read it from the start. The handles stay usable
     /// whatever happens to the name.
     fn create_temporary(&self) -> Result<(NamedTempFile, File)> {
-        let create = || -> std::io::Result<_> {
+        while_deleted(&self.directory, || {
             fs::create_dir_all(&self.directory)?;
             let temporary = tempfile::Builder::new()
                 .prefix(".partial-")
                 .tempfile_in(&self.directory)?;
             let file = File::open(temporary.path())?;
             Ok((temporary, file))
+        })
+    }
+
+    /// Keeps the folder within its limit after a copy of `added` bytes. Copies
+    /// that are replaced or deleted count as if they were still there, until the
+    /// next look.
+    fn make_room(&self, rooms: &Rooms, added: u64) -> Result<()> {
+        let Some(room) = rooms.of(&self.directory) else {
+            // A forked process does not count, and looks after every copy.
+            return self.max_bytes.map_or(Ok(()), |limit| self.evict_to(limit));
         };
-        let mut attempt = 1;
-        loop {
-            match create() {
-                // The directory may be deleted between any two steps. When that
-                // happens inside `create_dir_all`, it reports `AlreadyExists`.
-                Err(error)
-                    if attempt < CREATE_ATTEMPTS
-                        && matches!(
-                            error.kind(),
-                            ErrorKind::NotFound | ErrorKind::AlreadyExists
-                        ) =>
-                {
-                    attempt += 1;
-                }
-                created => return created.map_err(Error::local(&self.directory)),
-            }
+        // Held during the look: who waits finds the room that it has made.
+        let mut room = lock(&room);
+        let Some(limit) = self.max_bytes else {
+            // Nobody counts what is added without a limit.
+            room.left = 0;
+            return Ok(());
+        };
+        if room.limit == limit && added <= room.left {
+            room.left -= added;
+            return Ok(());
         }
+        // Until the look has succeeded, so that after an error the next copy
+        // leads to another one.
+        *room = Room { limit, left: 0 };
+        let part = limit / PARTS_OF_LIMIT;
+        let bytes = self.evict(limit, part)?;
+        room.left = part.min(limit - bytes);
+        Ok(())
     }
 
     /// Deletes the least recently used copies until at most `max_bytes` stay.
     pub fn evict_to(&self, max_bytes: u64) -> Result<()> {
+        self.evict(max_bytes, 0).map(drop)
+    }
+
+    /// The same, and then goes on to free `spare` bytes below the limit, but not
+    /// more: a big copy that fits into the limit stays. Returns what is left.
+    fn evict(&self, max_bytes: u64, spare: u64) -> Result<u64> {
         let listed = match fs::read_dir(&self.directory) {
             Ok(listed) => listed,
             // Somebody deleted the whole cache, so nothing is left to evict.
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(Error::local(&self.directory)(error)),
         };
         let mut entries: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
@@ -298,14 +368,33 @@ impl FileCache {
         }
         entries.sort();
         let mut total: u64 = entries.iter().map(|(_, size, _)| size).sum();
+        let wanted = max_bytes - spare;
         for (_, size, path) in entries {
-            if total <= max_bytes {
+            if total <= wanted || (total <= max_bytes && total - size < wanted) {
                 break;
             }
             remove_if_present(&path)?;
             total -= size;
         }
-        Ok(())
+        Ok(total)
+    }
+}
+
+/// Repeats the steps that begin with making `directory` when somebody deletes it
+/// between two of them. When that happens inside `create_dir_all`, it reports
+/// `AlreadyExists`.
+fn while_deleted<T>(directory: &LocalPath, steps: impl Fn() -> std::io::Result<T>) -> Result<T> {
+    let mut attempt = 1;
+    loop {
+        match steps() {
+            Err(error)
+                if attempt < CREATE_ATTEMPTS
+                    && matches!(error.kind(), ErrorKind::NotFound | ErrorKind::AlreadyExists) =>
+            {
+                attempt += 1;
+            }
+            done => return done.map_err(Error::local(directory)),
+        }
     }
 }
 
@@ -355,8 +444,9 @@ fn remove_if_present(path: &LocalPath) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::io::Read as _;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     use object_store::memory::InMemory;
 
@@ -463,6 +553,199 @@ mod tests {
         cache.evict_to(0).unwrap();
     }
 
+    /// How many bytes the copies have, and whether somebody has looked at all of
+    /// them since the last call. A look always deletes the mark first: it is the
+    /// oldest file there, and bigger than any limit.
+    fn bytes_and_look(cache: &FileCache) -> (u64, bool) {
+        let mark = cache.directory.join("mark");
+        let was_looked = !mark.exists();
+        let file = File::create(&mark).unwrap();
+        file.set_len(1 << 30).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        let copies = fs::read_dir(&cache.directory).unwrap();
+        let sizes = copies.map(|copy| copy.unwrap().metadata().unwrap().len());
+        (sizes.sum::<u64>() - (1 << 30), was_looked)
+    }
+
+    fn add(cache: &FileCache, id: &str, size: u64) {
+        let target = cache.directory.join(key("a", id).file_name());
+        let bytes = Bytes::from(vec![0; usize::try_from(size).unwrap()]);
+        cache.store(&target, &bytes).unwrap();
+    }
+
+    #[test]
+    fn the_folder_is_looked_at_once_for_a_part_of_the_limit() {
+        const SIZE: u64 = 10;
+        const PART: u64 = 5 * SIZE;
+        const MAX: u64 = PARTS_OF_LIMIT * PART;
+        let directory = tempfile::tempdir().unwrap();
+        let mut looks = 0;
+        for copy in 0..3 * MAX / SIZE {
+            // Every dataset opens its own.
+            let cache = FileCache::open(directory.path(), Some(MAX)).unwrap();
+            if copy == 0 {
+                bytes_and_look(&cache);
+            }
+            add(&cache, &format!("{copy}"), SIZE);
+            let (bytes, was_looked) = bytes_and_look(&cache);
+            looks += u64::from(was_looked);
+            assert!(bytes <= MAX, "{bytes} bytes after {copy}");
+            assert!(bytes >= (MAX - PART).min((copy + 1) * SIZE), "{bytes}");
+        }
+        // The copy that leads to the look is the sixth one.
+        assert_eq!(looks, (3 * MAX / SIZE).div_ceil(PART / SIZE + 1));
+    }
+
+    /// Another process only leaves its copies in the folder.
+    #[test]
+    fn what_another_process_adds_is_noticed_after_a_part_of_the_limit() {
+        const PART: u64 = 100;
+        const MAX: u64 = PARTS_OF_LIMIT * PART;
+        let directory = tempfile::tempdir().unwrap();
+        let cache = FileCache::open(directory.path(), Some(MAX)).unwrap();
+        add(&cache, "first", 1);
+        // It has filled the folder, which was empty a moment ago.
+        fs::write(cache.directory.join("other"), vec![0_u8; MAX as usize - 1]).unwrap();
+        for copy in 0..PART / 10 {
+            add(&cache, &format!("{copy}"), 10);
+            assert!(bytes_and_look(&cache).0 <= MAX + PART);
+        }
+        add(&cache, "last", 10);
+        assert!(bytes_and_look(&cache).0 <= MAX);
+    }
+
+    #[test]
+    fn a_big_copy_stays_as_long_as_it_fits() {
+        const MAX: u64 = 1000;
+        let sizes = |limit, added: &[u64]| {
+            let directory = tempfile::tempdir().unwrap();
+            let cache = FileCache::open(directory.path(), Some(limit)).unwrap();
+            for (size, id) in added.iter().zip(["a", "b", "c"]) {
+                add(&cache, id, *size);
+                // So that the next one is newer on every file system.
+                let copy = cache.directory.join(key("a", id).file_name());
+                if let Ok(copy) = File::options().write(true).open(copy) {
+                    let age = Duration::from_secs(1000 - id.as_bytes()[0] as u64);
+                    copy.set_modified(SystemTime::now() - age).unwrap();
+                }
+            }
+            let copies = fs::read_dir(&cache.directory).unwrap();
+            let sizes = copies.map(|copy| copy.unwrap().metadata().unwrap().len());
+            let mut sizes: Vec<_> = sizes.collect();
+            sizes.sort_unstable();
+            sizes
+        };
+        assert_eq!(sizes(MAX, &[999]), [999]);
+        assert_eq!(sizes(MAX, &[300, 499, 500]), [499, 500]);
+        assert_eq!(sizes(MAX, &[10, 20, 985]), [985]);
+        // It leaves less than a part, and no more than that is added without a look.
+        assert_eq!(sizes(MAX, &[985, 10, 10]), [10, 10]);
+        // Without room for them, no copy stays.
+        assert_eq!(sizes(MAX, &[1001]), [0; 0]);
+        assert_eq!(sizes(0, &[1, 2, 3]), [0; 0]);
+    }
+
+    #[test]
+    fn a_folder_is_counted_once_whatever_its_path_is() {
+        const MAX: u64 = PARTS_OF_LIMIT * 50;
+        let parent = tempfile::tempdir().unwrap();
+        let real = parent.path().join("cache");
+        fs::create_dir(&real).unwrap();
+        let link = parent.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // From the working directory up to the root, and down again.
+        let here = std::env::current_dir().unwrap();
+        let mut relative: PathBuf = here.components().skip(1).map(|_| "..").collect();
+        relative.push(real.strip_prefix("/").unwrap());
+        assert!(relative.is_relative() && relative.is_dir());
+
+        let caches = [&real, &link, &relative].map(|path| {
+            let cache = FileCache::open(path, Some(MAX)).unwrap();
+            // So another working directory makes no difference.
+            assert!(cache.directory.is_absolute());
+            cache
+        });
+        bytes_and_look(&caches[0]);
+        let mut looks = 0;
+        for (copy, cache) in (0..2 * MAX / 10).zip(caches.iter().cycle()) {
+            add(cache, &format!("{copy}"), 10);
+            let (bytes, was_looked) = bytes_and_look(cache);
+            looks += u64::from(was_looked);
+            assert!(bytes <= MAX, "{bytes} bytes after {copy}");
+        }
+        assert_eq!(looks, (2 * MAX / 10).div_ceil(50 / 10 + 1));
+    }
+
+    #[test]
+    fn what_was_added_under_another_limit_or_none_leads_to_a_look() {
+        const MAX: u64 = PARTS_OF_LIMIT * 20;
+        for other in [Some(2 * MAX), None] {
+            let directory = tempfile::tempdir().unwrap();
+            let cache = FileCache::open(directory.path(), Some(MAX)).unwrap();
+            let other = FileCache::open(directory.path(), other).unwrap();
+            add(&cache, "first", 10);
+            for copy in 0..2 * MAX / 10 {
+                add(&other, &format!("{copy}"), 10);
+            }
+            assert!(bytes_and_look(&cache).0 > MAX);
+            add(&cache, "second", 10);
+            let (bytes, was_looked) = bytes_and_look(&cache);
+            assert!(bytes <= MAX && was_looked, "{bytes}");
+            // And then it counts again.
+            add(&cache, "third", 10);
+            assert!(!bytes_and_look(&cache).1);
+        }
+    }
+
+    #[test]
+    fn after_a_look_that_failed_the_next_copy_leads_to_another_one() {
+        const MAX: u64 = PARTS_OF_LIMIT * 20;
+        let directory = tempfile::tempdir().unwrap();
+        let cache = FileCache::open(directory.path(), Some(MAX)).unwrap();
+        add(&cache, "first", 10);
+        fs::write(cache.directory.join("other"), vec![0_u8; MAX as usize]).unwrap();
+        // It is the first one to delete, and a folder is not deleted as a copy.
+        let obstacle = cache.directory.join("obstacle");
+        fs::create_dir(&obstacle).unwrap();
+        let opened = File::open(&obstacle).unwrap();
+        opened.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+
+        let target = cache.directory.join("more than there is room for");
+        let failed = cache.store(&target, &vec![0; 21].into());
+        assert!(matches!(failed, Err(Error::LocalFile { .. })), "{failed:?}");
+        fs::remove_dir(&obstacle).unwrap();
+        // The room from before the error was enough for this one.
+        add(&cache, "second", 10);
+        assert!(bytes_and_look(&cache).0 <= MAX);
+    }
+
+    #[test]
+    fn a_forked_process_looks_after_every_copy_and_waits_for_no_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = FileCache::open(directory.path(), Some(1000)).unwrap();
+        let inherited = Rooms::new();
+        inherited
+            .owner
+            .store(std::process::id() + 1, Ordering::Relaxed);
+        std::thread::scope(|scope| {
+            // A thread that does not exist here held it at the time of the fork.
+            let _held = lock(&inherited.folders);
+            let (done, wait) = mpsc::channel();
+            let (cache, inherited) = (&cache, &inherited);
+            scope.spawn(move || {
+                for _ in 0..3 {
+                    bytes_and_look(cache);
+                    cache.make_room(inherited, 1).unwrap();
+                    done.send(bytes_and_look(cache).1).unwrap();
+                }
+            });
+            for _ in 0..3 {
+                let was_looked = wait.recv_timeout(Duration::from_secs(60));
+                assert!(was_looked.expect("it waits for the lock"));
+            }
+        });
+    }
+
     #[test]
     fn an_empty_path_is_no_directory_for_the_cache() {
         for max_bytes in [None, Some(1)] {
@@ -562,8 +845,68 @@ mod tests {
         assert_eq!(fs::read_dir(&shared).unwrap().count(), 7);
     }
 
-    /// The directory for [`two_processes_share_a_directory`] in its children.
+    /// The directory for the children of [`run_in_two_processes`].
     const SHARED: &str = "PERPER_TEST_SHARED_CACHE";
+
+    /// In one of two processes: their directory, when both are there.
+    fn shared_directory() -> Option<PathBuf> {
+        let parent = std::env::var_os(SHARED).map(PathBuf::from)?;
+        fs::write(parent.join(format!("{}", std::process::id())), "").unwrap();
+        let begin = std::time::Instant::now();
+        while fs::read_dir(&parent).unwrap().count() < 3 {
+            assert!(begin.elapsed().as_secs() < 60, "the other never came");
+            std::thread::yield_now();
+        }
+        Some(parent)
+    }
+
+    /// Runs a test of this module in two processes at once. `parent` has one
+    /// entry, the folder `cache`. Returns how many bytes the copies have after it.
+    fn run_in_two_processes(test: &str, parent: &LocalPath) -> u64 {
+        let children = [(); 2].map(|()| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("cache::tests::{test}"), "--nocapture"])
+                .env(SHARED, parent)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        });
+        for child in children {
+            let done = child.wait_with_output().unwrap();
+            let said = [done.stdout, done.stderr].concat();
+            let said = String::from_utf8_lossy(&said);
+            assert!(done.status.success(), "{said}");
+            assert!(said.contains("1 passed"), "{said}");
+        }
+        let copies = fs::read_dir(parent.join("cache").join(COPIES_FOLDER)).unwrap();
+        let sizes = copies.map(|copy| {
+            let copy = copy.unwrap();
+            let name = copy.file_name();
+            assert!(!name.to_string_lossy().starts_with('.'), "{name:?} is left");
+            copy.metadata().unwrap().len()
+        });
+        sizes.sum()
+    }
+
+    #[test]
+    fn two_processes_exceed_the_limit_by_one_part_at_most() {
+        const SIZE: u64 = 10;
+        const PART: u64 = 5 * SIZE;
+        const MAX: u64 = PARTS_OF_LIMIT * PART;
+        if let Some(parent) = shared_directory() {
+            let cache = FileCache::open(parent.join("cache"), Some(MAX)).unwrap();
+            for copy in 0..2 * MAX / SIZE {
+                add(&cache, &format!("{} {copy}", std::process::id()), SIZE);
+            }
+            return;
+        }
+        let parent = tempfile::tempdir().unwrap();
+        fs::create_dir(parent.path().join("cache")).unwrap();
+        let test = "two_processes_exceed_the_limit_by_one_part_at_most";
+        let bytes = run_in_two_processes(test, parent.path());
+        assert!((MAX - PART..=MAX + PART).contains(&bytes), "{bytes}");
+    }
 
     #[test]
     fn two_processes_share_a_directory() {
@@ -571,16 +914,8 @@ mod tests {
         const READS: usize = 200;
         const SIZE: usize = 1024;
         const MAX_BYTES: u64 = 3 * SIZE as u64;
-        const NAME: &str = "cache::tests::two_processes_share_a_directory";
 
-        if let Some(parent) = std::env::var_os(SHARED).map(PathBuf::from) {
-            // One of the two. Both begin when both are there.
-            fs::write(parent.join(format!("{}", std::process::id())), "").unwrap();
-            let begin = std::time::Instant::now();
-            while fs::read_dir(&parent).unwrap().count() < 3 {
-                assert!(begin.elapsed().as_secs() < 60, "the other never came");
-                std::thread::yield_now();
-            }
+        if let Some(parent) = shared_directory() {
             let cache = FileCache::open(parent.join("cache"), Some(MAX_BYTES)).unwrap();
             let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
             runtime.block_on(async {
@@ -608,33 +943,11 @@ mod tests {
         let directory = parent.path().join("cache");
         fs::create_dir_all(directory.join("folder")).unwrap();
         fs::write(directory.join("rows.parquet"), [7; 10 * SIZE]).unwrap();
-        let children = [(); 2].map(|()| {
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", NAME, "--nocapture"])
-                .env(SHARED, parent.path())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .unwrap()
-        });
-        for child in children {
-            let done = child.wait_with_output().unwrap();
-            let said = [done.stdout, done.stderr].concat();
-            let said = String::from_utf8_lossy(&said);
-            assert!(done.status.success(), "{said}");
-            assert!(said.contains("1 passed"), "{said}");
-        }
+        let copies = run_in_two_processes("two_processes_share_a_directory", parent.path());
 
         assert!(directory.join("folder").is_dir());
         let foreign = fs::read(directory.join("rows.parquet")).unwrap();
         assert_eq!(foreign, [7; 10 * SIZE]);
-        let mut copies = 0;
-        for entry in fs::read_dir(directory.join(COPIES_FOLDER)).unwrap() {
-            let entry = entry.unwrap();
-            let name = entry.file_name();
-            assert!(!name.to_string_lossy().starts_with('.'), "{name:?} is left");
-            copies += entry.metadata().unwrap().len();
-        }
         assert!((1..=MAX_BYTES).contains(&copies), "{copies}");
     }
 

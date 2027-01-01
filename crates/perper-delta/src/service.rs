@@ -218,28 +218,22 @@ impl<K: DurableKey> Part<K> {
         part
     }
 
-    /// The first bound for which both parts have evidence that differs.
+    /// The first bound for which both parts have artifacts that differ.
     ///
-    /// Evidence that only one of them has is no contradiction: a retry that
-    /// divides the work differently records positions for other bounds.
-    pub(crate) fn contradicting_evidence(&self, other: &Self) -> Option<String> {
+    /// Artifacts that only one of them has are no contradiction: a retry that
+    /// divides the work differently has them for other bounds. Nor is another
+    /// position of the source: the same records can come from several places.
+    pub(crate) fn contradicting_artifacts(&self, other: &Self) -> Option<String> {
         self.evidence().find_map(|own| {
             let mut same_bound = other
                 .evidence()
                 .filter(|theirs| own.through.cmp_as_end(theirs.through).is_eq());
-            same_bound.find_map(|theirs| {
-                let key = own.through.key();
-                match (own.source_position, theirs.source_position) {
-                    (Some(a), Some(b)) if a != b => {
-                        return Some(format!("the source position at {key} is `{a}`, not `{b}`"));
-                    }
-                    _ => {}
-                }
-                let differ = !own.artifacts.is_empty()
+            let differ = same_bound.any(|theirs| {
+                !own.artifacts.is_empty()
                     && !theirs.artifacts.is_empty()
-                    && own.artifacts != theirs.artifacts;
-                differ.then(|| format!("the artifacts at {key} differ"))
-            })
+                    && own.artifacts != theirs.artifacts
+            });
+            differ.then(|| format!("the artifacts at {} differ", own.through.key()))
         })
     }
 }
