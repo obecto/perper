@@ -9,8 +9,10 @@ use perper_delta::Error;
 use perper_delta::artifacts::ArtifactRef;
 use perper_delta::catalog::DatasetDefinition;
 use perper_delta::publisher::{PartOutcome, Publisher, PublisherConfig};
+use perper_delta::reader::History;
 use perper_delta::revision::{Correction, Revision};
 use perper_delta::service::{Attempt, InputRef, Part};
+use perper_delta::table::Snapshot;
 use perper_delta::terms::Terms;
 use perper_delta::writer::{Proof, Submission, WriterOptions};
 
@@ -322,7 +324,7 @@ async fn proven(
 }
 
 #[tokio::test]
-async fn another_source_position_is_not_the_same_publication() {
+async fn artifacts_and_not_source_positions_are_compared() {
     let world = World::new();
     let mut publisher = world.publisher(&definition("A")).await;
     let id = attempt(&publisher, 1);
@@ -346,20 +348,13 @@ async fn another_source_position_is_not_the_same_publication() {
     let outcome = publish_one(&mut publisher, first).await;
     assert_eq!(outcome, PartOutcome::AlreadyPublished);
 
-    // The same rows and intervals, but the evidence at 9 or at 4 differs.
+    // The same rows and intervals, but the artifact at 9 or at 4 differs.
     let different = [
-        (0, vec![proof(9, "offset-8", &[])]),
         (0, vec![proof(9, "offset-9", &[two])]),
-        (
-            0,
-            vec![proof(4, "offset-5", &[one]), proof(9, "offset-9", &[one])],
-        ),
         (
             0,
             vec![proof(4, "offset-4", &[two]), proof(9, "offset-9", &[one])],
         ),
-        (0, vec![proof(4, "offset-5", &[])]),
-        (5, vec![proof(9, "offset-8", &[])]),
     ];
     let version = publisher.snapshot().version();
     for (start, proofs) in different {
@@ -370,8 +365,16 @@ async fn another_source_position_is_not_the_same_publication() {
             "{proofs:?}"
         );
     }
-    // Another division with the same evidence at the shared bounds.
+    // Other positions, or another division with the same evidence at the
+    // shared bounds.
     for (start, proofs) in [
+        (0, vec![proof(9, "offset-8", &[])]),
+        (
+            0,
+            vec![proof(4, "offset-5", &[one]), proof(9, "offset-9", &[one])],
+        ),
+        (0, vec![proof(4, "offset-5", &[])]),
+        (5, vec![proof(9, "offset-8", &[])]),
         (0, vec![proof(4, "offset-4", &[one])]),
         (5, vec![proof(9, "offset-9", &[one])]),
     ] {
@@ -449,7 +452,7 @@ async fn evidence_moves_only_to_the_interval_whose_bound_it_proves() {
 }
 
 #[tokio::test]
-async fn every_proven_source_position_is_kept_for_later_retries() {
+async fn every_proven_source_position_of_the_first_publication_is_kept() {
     let world = World::new();
     let mut publisher = world.publisher(&definition("A")).await;
     let id = attempt(&publisher, 1);
@@ -462,30 +465,32 @@ async fn every_proven_source_position_is_kept_for_later_retries() {
     ];
     let first = proven(&world, id, 0, &proofs).await;
     publish_one(&mut publisher, first).await;
-    let record = &publisher.snapshot().coverage_records()[0].part;
-    assert_eq!(record.source_position.as_deref(), Some("offset-9"));
-    let kept: Vec<_> = record
-        .checkpoints
-        .iter()
-        .map(|one| (*one.through.key(), one.source_position.as_deref()))
-        .collect();
-    assert_eq!(kept, [(4, Some("offset-4")), (7, Some("offset-7"))]);
+    let check_kept = |snapshot: &Snapshot<i64>| {
+        let [record] = snapshot.coverage_records() else {
+            panic!("one publication");
+        };
+        let at_end = record.part.source_position.as_deref();
+        assert_eq!(at_end, Some("offset-9"));
+        let inside = record.part.checkpoints.iter();
+        let kept: Vec<_> = inside
+            .map(|one| (*one.through.key(), one.source_position.as_deref()))
+            .collect();
+        assert_eq!(kept, [(4, Some("offset-4")), (7, Some("offset-7"))]);
+    };
+    check_kept(publisher.snapshot());
 
     let version = publisher.snapshot().version();
     for (start, end) in [(0, 4), (5, 7), (0, 7)] {
-        let contradictory = [proof(end, "offset-other", &[])];
-        let contradictory = proven(&world, id, start, &contradictory).await;
-        let report = publisher.publish(vec![contradictory]).await.unwrap();
-        assert!(
-            matches!(report.submissions[0], Err(Error::ConflictingContent { .. })),
-            "[{start}, {end}]: {report:?}"
-        );
-        let same = [proof(end, &format!("offset-{end}"), &[])];
-        let same = proven(&world, id, start, &same).await;
-        let outcome = publish_one(&mut publisher, same).await;
+        let other = [proof(end, "offset-other", &[])];
+        let other = proven(&world, id, start, &other).await;
+        let outcome = publish_one(&mut publisher, other).await;
         assert_eq!(outcome, PartOutcome::AlreadyPublished);
     }
     assert_eq!(publisher.snapshot().version(), version);
+    check_kept(publisher.snapshot());
+    // Whoever reads the table now finds the same.
+    let history = History::<i64>::new(&world.storage, definition("A").stream());
+    check_kept(&history.snapshot(None).await.unwrap().unwrap());
 }
 
 #[tokio::test]

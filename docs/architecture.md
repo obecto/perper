@@ -977,8 +977,14 @@ checks the logical parts even when the files have been written successfully.
    identity (§3.1). Before publishing, coverage, input revisions and content are reconciled. The
    descriptions are compared, and the checksums over the logical records in the agreed order. In a
    retry, the compression, the number and the boundaries of the files can differ. Even then, the
-   covered part is recognized by its records and positions. Losing the worker after the part has
-   been accepted does not invalidate the checked files.
+   covered part is recognized by its records. Losing the worker after the part has been accepted
+   does not invalidate the checked files.
+
+   For keys that are already published, the versions of the inputs, the records and the artifacts
+   decide. If late records that were added to these keys are among the records, they must have come
+   from the same versions of the inputs too. The position of the source is stored with what was
+   published first, but it is not compared: two processes can read the same records from different
+   places, for example from an archive and from a live connection.
 2. When the coordinator changes, the new one publishes the next generation number and its own
    identifier in the table. The generation takes effect with a successful transaction. Every
    publication, the change included, checks the right to write and the coverage in version `v` and
@@ -988,9 +994,9 @@ checks the logical parts even when the files have been written successfully.
    read, the right to publish is checked, and only the uncovered remainder is prepared. With partial
    overlap, the files are divided or built again for this remainder. After a lost answer, the same
    check is made. An identical part that is already published counts as a success. After a new
-   division, the covered keys, the positions and the versions are compared, even if the identifiers
-   of the parts differ. Contradicting content is an error. After an unclear outcome, the
-   reconciliation is awaited before the interval affected is confirmed or assigned again.
+   division, the covered keys and the versions are compared, even if the identifiers of the parts
+   differ. Contradicting content is an error. After an unclear outcome, the reconciliation is awaited
+   before the interval affected is confirmed or assigned again.
 4. The [transaction number of the
    application](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#transaction-identifiers)
    can record the progress of the publisher. A single number does not show which intervals were

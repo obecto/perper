@@ -47,7 +47,7 @@ from live_support import (
 )
 
 from perper import LocalBackend
-from perper.errors import ConflictingContentError, FencedError, StorageError
+from perper.errors import FencedError, StorageError
 from perper.live import LiveConfig, LiveRows
 from perper.live.hub import LiveHub
 from perper.live.journal import Journal, JournalFull
@@ -397,9 +397,6 @@ class Watched:
                     await self.competitors.pop(0)(self._publisher)
             self._crash()
             if is_answered or self.makes_one:
-                if not is_answered:
-                    # The same keys look different if records have come when it is repeated.
-                    self.ends_with += (ConflictingContentError,)
                 self.makes_one = False
                 result = await found(*args, **options)
                 if name != "claim":

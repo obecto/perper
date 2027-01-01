@@ -727,8 +727,10 @@ impl<K: DurableKey> Publisher<K> {
     /// same inputs, evidence and rows (spec §5.2, items 1 and 3).
     ///
     /// Rows match when they are what an ordinary publication made visible, or
-    /// that together with the late rows of the first revisions after it. This
-    /// does not depend on how either side divided the keys.
+    /// that together with the late rows of the first revisions after it. These
+    /// revisions must then have the same inputs too, or readers that require
+    /// them would still miss the late rows. This does not depend on how either
+    /// side divided the keys.
     async fn compare_published(
         &self,
         submission: &Submission<K>,
@@ -749,7 +751,7 @@ impl<K: DurableKey> Publisher<K> {
                 let reason = format!("version {} used other input versions", record.version);
                 return Err(conflict(&earlier.interval, reason));
             }
-            if let Some(reason) = earlier.contradicting_evidence(part) {
+            if let Some(reason) = earlier.contradicting_artifacts(part) {
                 let reason = format!("in version {} {reason}", record.version);
                 return Err(conflict(&earlier.interval, reason));
             }
@@ -779,9 +781,17 @@ impl<K: DurableKey> Publisher<K> {
                 .snapshot
                 .published_content(&part.partition, &shared)
                 .await?;
-            if !published.matches(rows, checksum) {
+            let Some(late) = published.late_among(rows, checksum) else {
                 let reason =
                     format!("published are {published}, submitted are {rows} rows, {checksum}");
+                return Err(conflict(&shared, reason));
+            };
+            let inputs = input_versions(&part.inputs);
+            let mut late = late.iter().map(|(record, _)| record);
+            if let Some(record) = late.find(|record| input_versions(&record.inputs) != inputs) {
+                let version = record.version;
+                let reason =
+                    format!("the late rows of version {version} have other input versions");
                 return Err(conflict(&shared, reason));
             }
         }

@@ -230,19 +230,39 @@ async fn the_records_of_a_corrected_interval_are_exact() {
     ));
 }
 
+/// The version of the only input.
+fn from(version: u64) -> BTreeMap<String, InputRef<i64>> {
+    let input = InputRef {
+        stream: versioned("source", "A", "1").stream(),
+        version,
+        ranges: vec![interval(0, 10)],
+    };
+    BTreeMap::from([("src".to_owned(), input)])
+}
+
+/// A late row of the value -1 for each key of the partition `p`.
+fn late(
+    publisher: &Publisher<i64>,
+    id: u8,
+    keys: &[i64],
+    inputs: BTreeMap<String, InputRef<i64>>,
+) -> Revision<i64> {
+    Revision {
+        partition: partition("p"),
+        physical: None,
+        rows: rows(keys.iter().map(|key| (*key, -1.0))),
+        source_positions: keys.iter().map(|key| format!("{id}/{key}")).collect(),
+        inputs,
+        id: PartId(Digest::from_bytes([id; 32])),
+        attempt: attempt(publisher, u64::from(id)),
+    }
+}
+
 #[tokio::test]
 async fn late_rows_from_other_inputs_do_not_count_until_they_are_replaced() {
     let world = World::new();
     let definition = definition("A");
     let mut publisher = world.publisher(&definition).await;
-    let from = |version| {
-        let input = InputRef {
-            stream: versioned("source", "A", "1").stream(),
-            version,
-            ranges: vec![interval(0, 10)],
-        };
-        BTreeMap::from([("src".to_owned(), input)])
-    };
     let computed = async |publisher: &Publisher<i64>, number, keys: (i64, i64), version| {
         let id = attempt(publisher, number);
         let mut writer = writer(&world.storage, &definition, id, WriterOptions::default());
@@ -252,15 +272,6 @@ async fn late_rows_from_other_inputs_do_not_count_until_they_are_replaced() {
         let batch = keyed(keys.0..=keys.1);
         writer.push(&partition("p"), None, &batch).unwrap();
         writer.finish().await.unwrap().submissions.remove(0)
-    };
-    let late = |publisher: &Publisher<i64>, id: u8, keys: &[i64], inputs| Revision {
-        partition: partition("p"),
-        physical: None,
-        rows: rows(keys.iter().map(|key| (*key, -1.0))),
-        source_positions: keys.iter().map(|key| format!("{id}/{key}")).collect(),
-        inputs,
-        id: PartId(Digest::from_bytes([id; 32])),
-        attempt: attempt(publisher, u64::from(id)),
     };
     // Reading fails exactly when keys are missing.
     let gaps = |publisher: &Publisher<i64>, version| {
@@ -319,6 +330,86 @@ async fn late_rows_from_other_inputs_do_not_count_until_they_are_replaced() {
                 .unwrap();
             assert_eq!(gaps(&publisher, 1), left);
         }
+    }
+}
+
+#[tokio::test]
+async fn a_publication_with_late_rows_from_other_inputs_is_not_the_same() {
+    let definition = definition("A");
+    let first = [(12, 1.0)];
+    let both = [(12, 1.0), (15, -1.0)];
+    let all = [(12, 1.0), (15, -1.0), (18, -1.0)];
+    for (inputs, is_same) in [(from(1), true), (from(2), false), (BTreeMap::new(), false)] {
+        let world = World::new();
+        let mut publisher = world.publisher(&definition).await;
+        // From another place of the source each time.
+        let computed = async |number, keys: (i64, i64), values: &[(i64, f64)]| {
+            let id = attempt(&publisher, number);
+            let mut writer = writer(&world.storage, &definition, id, WriterOptions::default());
+            let mut assignment = assignment("p", keys.0, Some(keys.1));
+            assignment.inputs = from(1);
+            writer.assign(assignment).unwrap();
+            let batch = rows(values.iter().copied());
+            writer.push(&partition("p"), None, &batch).unwrap();
+            let proof = Proof {
+                source_position: Some(format!("offset-{number}")),
+                ..through(keys.1)
+            };
+            writer.prove(&partition("p"), proof).unwrap();
+            writer.finish().await.unwrap().submissions.remove(0)
+        };
+        let published = computed(1, (11, 20), &first).await;
+        let originals = [
+            computed(2, (11, 20), &first).await,
+            computed(3, (11, 14), &first).await,
+        ];
+        let with_one = [
+            computed(4, (11, 20), &both).await,
+            computed(5, (13, 20), &both[1..]).await,
+            computed(6, (15, 15), &both[1..]).await,
+            computed(7, (5, 30), &both).await,
+        ];
+        let with_two = [
+            computed(8, (11, 20), &all).await,
+            computed(9, (16, 20), &all[2..]).await,
+        ];
+        publish_one(&mut publisher, published).await;
+
+        // The second late row has the right inputs in any case.
+        for (id, key, inputs) in [(50, 15, inputs), (51, 18, from(1))] {
+            let row = late(&publisher, id, &[key], inputs);
+            publisher
+                .publish_revision(&row, &Terms::default())
+                .await
+                .unwrap();
+        }
+        let version = publisher.snapshot().version();
+        for original in originals {
+            let outcome = publish_one(&mut publisher, original).await;
+            assert_eq!(outcome, PartOutcome::AlreadyPublished);
+        }
+        let [with_one @ .., wider] = with_one;
+        let [with_two, second_alone] = with_two;
+        for submission in with_one.into_iter().chain([with_two]) {
+            if is_same {
+                let outcome = publish_one(&mut publisher, submission).await;
+                assert_eq!(outcome, PartOutcome::AlreadyPublished);
+                continue;
+            }
+            let report = publisher.publish(vec![submission]).await.unwrap();
+            let Err(Error::ConflictingContent { reason, .. }) = &report.submissions[0] else {
+                panic!("{:?}", report.submissions);
+            };
+            assert!(reason.contains("other input versions"), "{reason}");
+        }
+        let outcome = publish_one(&mut publisher, second_alone).await;
+        assert_eq!(outcome, PartOutcome::AlreadyPublished);
+        assert_eq!(publisher.snapshot().version(), version);
+
+        // Nothing of a wider publication is added either.
+        let report = publisher.publish(vec![wider]).await.unwrap();
+        assert_eq!(report.submissions[0].is_ok(), is_same);
+        assert_eq!(publisher.snapshot().version() > version, is_same);
     }
 }
 

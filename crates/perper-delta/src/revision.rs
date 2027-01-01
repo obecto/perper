@@ -80,27 +80,40 @@ pub struct Revised<K> {
 
 /// What is published for an interval, revision by revision.
 #[derive(Debug)]
-pub(crate) struct PublishedContent {
-    /// First without any late row, then with those of one more revision each.
-    states: Vec<RowSetDigest>,
+pub(crate) struct PublishedContent<'a, K> {
+    original: RowSetDigest,
+    /// Each revision with late rows, and the content that they made with all
+    /// rows before them.
+    late: Vec<(&'a RevisionRecord<K>, RowSetDigest)>,
 }
 
-impl PublishedContent {
+impl<'a, K> PublishedContent<'a, K> {
     /// The rows of the ordinary publication or of the last correction.
     pub(crate) fn original(&self) -> RowSetDigest {
-        self.states[0]
+        self.original
     }
 
-    pub(crate) fn matches(&self, rows: u64, checksum: Digest) -> bool {
-        let mut states = self.states.iter();
-        states.any(|state| (state.rows(), state.checksum()) == (rows, checksum))
+    /// The revisions whose late rows are among the given ones. `None` when
+    /// these rows were never what is published.
+    pub(crate) fn late_among(
+        &self,
+        rows: u64,
+        checksum: Digest,
+    ) -> Option<&[(&'a RevisionRecord<K>, RowSetDigest)]> {
+        let is_same = |state: &RowSetDigest| (state.rows(), state.checksum()) == (rows, checksum);
+        let count = if is_same(&self.original) {
+            0
+        } else {
+            1 + self.late.iter().position(|(_, state)| is_same(state))?
+        };
+        Some(&self.late[..count])
     }
 }
 
-impl fmt::Display for PublishedContent {
+impl<K> fmt::Display for PublishedContent<'_, K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.states[0])?;
-        for state in &self.states[1..] {
+        write!(f, "{}", self.original)?;
+        for (_, state) in &self.late {
             write!(f, ", then {state}")?;
         }
         Ok(())
@@ -152,15 +165,19 @@ impl<K: DurableKey> Snapshot<K> {
         &self,
         partition: &LogicalPartitionId,
         interval: &Interval<K>,
-    ) -> Result<PublishedContent> {
-        let revision_of: BTreeMap<(&K, i64), u64> = self
+    ) -> Result<PublishedContent<'_, K>> {
+        let mut original = RowSetDigest::default();
+        let mut late: BTreeMap<u64, (&RevisionRecord<K>, RowSetDigest)> = BTreeMap::new();
+        let mut revision_of: BTreeMap<(&K, i64), u64> = BTreeMap::new();
+        let late_rows = self
             .late_rows(partition)
             .filter(|(_, row)| interval.contains_key(&row.key))
-            .filter(|(record, row)| !self.is_replaced(record, &row.key))
-            .map(|(record, row)| ((&row.key, row.seq), record.version))
-            .collect();
-        let mut original = RowSetDigest::default();
-        let mut late: BTreeMap<u64, RowSetDigest> = BTreeMap::new();
+            .filter(|(record, row)| !self.is_replaced(record, &row.key));
+        for (record, row) in late_rows {
+            revision_of.insert((&row.key, row.seq), record.version);
+            late.entry(record.version)
+                .or_insert((record, RowSetDigest::default()));
+        }
         let mut scan = self.scan_published(vec![partition.0.clone()], interval.clone(), None, 8192);
         while let Some(batch) = scan.next_positioned().await? {
             let mut rows_of: BTreeMap<Option<u64>, Vec<u32>> = BTreeMap::new();
@@ -170,20 +187,22 @@ impl<K: DurableKey> Snapshot<K> {
                 rows_of.entry(version).or_default().push(row_index(row)?);
             }
             for (version, rows) in rows_of {
-                let digest = match version {
-                    Some(version) => late.entry(version).or_default(),
+                let digest = match version.and_then(|version| late.get_mut(&version)) {
+                    Some((_, digest)) => digest,
                     None => &mut original,
                 };
                 digest.add_batch(self.schema(), &take_rows(&batch, rows)?)?;
             }
         }
-        let mut states = vec![original];
-        for digest in late.values() {
-            let mut state = states[states.len() - 1];
-            state.merge(digest);
-            states.push(state);
-        }
-        Ok(PublishedContent { states })
+        let mut state = original;
+        let late = late.into_values().map(|(record, digest)| {
+            state.merge(&digest);
+            (record, state)
+        });
+        Ok(PublishedContent {
+            late: late.collect(),
+            original,
+        })
     }
 }
 
