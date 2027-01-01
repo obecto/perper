@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from collections.abc import Generator, Iterable, Mapping
 from datetime import datetime
@@ -362,6 +363,15 @@ class VirtualDataset:
         were cleaned up. Without a pin the store is asked at every call, so that
         every way to look at such a version gives the same answer."""
         snapshot = await self._history(pins=pins).snapshot(version)
+        for stream, files, size in _core.take_large_tables():
+            logging.getLogger("perper.dataset").warning(
+                "table %s has %d files, and its log takes about %d MiB in memory: more than all "
+                "other tables may take together. Only one such table is remembered at a time. "
+                "Joining its small files with maintain() makes it smaller",
+                stream,
+                files,
+                size >> 20,
+            )
         if snapshot is not None and self._descriptor is None:
             self._descriptor = snapshot.descriptor
         return snapshot

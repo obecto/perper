@@ -42,7 +42,7 @@ mod _core {
         EditionRecord, History, Maintenance, MaintenanceReport, Measures, PartOutcome, PartRecord,
         PublishReport, Publisher, PublisherStats, ReaderPosition, RevisionRecord, RoleClaim, Scan,
         ScanBatch, Snapshot, Storage, StorageConfig, Submission, WriterLease, WriterStats,
-        forget_loaded_versions,
+        forget_loaded_versions, take_large_tables,
     };
     #[pymodule_export]
     use crate::identity::{

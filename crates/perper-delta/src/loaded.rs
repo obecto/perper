@@ -10,7 +10,7 @@
 //! What is remembered only replaces the reading of the log. It holds no client,
 //! and the files of rows are verified as without it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use futures::TryStreamExt as _;
@@ -27,8 +27,10 @@ use crate::table::RawTable;
 /// [`Storage::remembering`]. Cheap to clone, and all clones share the content.
 ///
 /// Storages of different places, or with different access scopes, can share it.
-/// What was not used for the longest time is forgotten first. An error is never
-/// remembered.
+/// What was not used for the longest time is forgotten first. A version that is
+/// over the limit alone does not count towards it, and only the last one of them
+/// is remembered: whoever reads such a table needs that memory anyway. An error
+/// is never remembered.
 #[derive(Clone, Debug)]
 pub struct LoadedVersions(Arc<Shared>);
 
@@ -47,9 +49,24 @@ struct Content {
     uses: u64,
     /// Held while something is loaded that nobody has loaded yet.
     turns: HashMap<(Address, Option<u64>), Weak<Turn>>,
+    /// The tables that had a version over the limit, and those of them that
+    /// nobody was told about yet.
+    large: HashSet<Address>,
+    untold: Vec<LargeTable>,
 }
 
 type Turn = tokio::sync::Mutex<()>;
+
+/// A table with a version that is over the limit of [`LoadedVersions`] alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LargeTable {
+    /// The stream of the table.
+    pub stream: LogicalStreamId,
+    /// How many active files the version has.
+    pub files: usize,
+    /// About how much memory it takes.
+    pub bytes: u64,
+}
 
 /// Where a table is, and under which access scope it is read.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -127,7 +144,8 @@ impl Listed {
 }
 
 impl LoadedVersions {
-    /// Remembers versions of about `max_bytes` in all.
+    /// Remembers versions of about `max_bytes` in all, and beside them at most
+    /// one that is bigger than that. Nothing if it is 0.
     pub fn new(max_bytes: u64) -> Self {
         Self(Arc::new(Shared {
             process: std::process::id(),
@@ -155,6 +173,13 @@ impl LoadedVersions {
         self.content().map_or(0, |content| content.bytes)
     }
 
+    /// The tables that were found to be over the limit since the last call. Each
+    /// is told once.
+    pub fn take_large_tables(&self) -> Vec<LargeTable> {
+        let content = self.content();
+        content.map_or_else(Vec::new, |mut content| std::mem::take(&mut content.untold))
+    }
+
     fn content(&self) -> Option<MutexGuard<'_, Content>> {
         self.is_of_this_process().then(|| lock(&self.0.content))
     }
@@ -173,7 +198,8 @@ impl LoadedVersions {
     }
 
     fn add(&self, address: &Address, found: Found, mut is_fixed: bool) {
-        let Some(mut content) = self.content() else {
+        let limit = self.0.max_bytes;
+        let Some(mut content) = self.content().filter(|_| limit > 0) else {
             return;
         };
         let version = found.raw.version;
@@ -193,14 +219,29 @@ impl LoadedVersions {
             last_use: content.uses,
             is_fixed,
         };
+        if entry.bytes > limit {
+            let other = content.versions.iter().find(|(_, e)| e.bytes > limit);
+            if let Some((address, version)) = other.map(|(key, _)| key.clone()) {
+                content.remove(&address, version);
+            }
+            if content.large.insert(address.clone()) {
+                content.untold.push(LargeTable {
+                    stream: address.stream,
+                    files: entry.found.raw.paths().count(),
+                    bytes: entry.bytes,
+                });
+            }
+        }
         content.bytes += entry.bytes;
         content.versions.insert((address.clone(), version), entry);
-        while content.bytes > self.0.max_bytes {
-            let oldest = content.versions.iter().min_by_key(|(_, e)| e.last_use);
-            let Some(((address, version), _)) = oldest else {
+        let sizes = content.versions.values().map(|e| e.bytes);
+        let large: u64 = sizes.filter(|bytes| *bytes > limit).sum();
+        while content.bytes - large > limit {
+            let small = content.versions.iter().filter(|(_, e)| e.bytes <= limit);
+            let oldest = small.min_by_key(|(_, e)| e.last_use);
+            let Some((address, version)) = oldest.map(|(key, _)| key.clone()) else {
                 break;
             };
-            let (address, version) = (address.clone(), *version);
             content.remove(&address, version);
         }
     }
@@ -390,13 +431,23 @@ impl Storage {
         stream: &LogicalStreamId,
     ) -> Result<Option<RawTable>> {
         let address = self.address(stream);
-        if let Some(raw) = self.go_on(loaded, &address).await? {
-            return Ok(Some(raw));
+        let mut asked = None;
+        if let Some(Found { raw, mark }) = loaded.get(&address, None) {
+            let listed = self.list_log(stream).await?;
+            if listed.mark(raw.version) != Some(mark) {
+                loaded.forget_changed(&address, &listed);
+            } else if listed.last() == Some(raw.version) {
+                return Ok(Some(raw));
+            } else {
+                asked = Some(listed);
+            }
         }
+        // Also for the newer entries alone: each reader makes a state of its own
+        // from them, and all at once these could take any amount of memory.
         let turn = loaded.turn(&address, None);
         let _turn = turn.lock().await;
         // Somebody else may have loaded it meanwhile.
-        if let Some(raw) = self.go_on(loaded, &address).await? {
+        if let Some(raw) = self.go_on(loaded, &address, asked).await? {
             return Ok(Some(raw));
         }
         let before = self.list_log(stream).await?;
@@ -410,12 +461,23 @@ impl Storage {
 
     /// The latest version from the greatest known one on. `None` when that is
     /// not in the store any more, or when only the whole log leads further.
-    async fn go_on(&self, loaded: &LoadedVersions, address: &Address) -> Result<Option<RawTable>> {
+    /// `asked` is the log as this reader has found it already.
+    async fn go_on(
+        &self,
+        loaded: &LoadedVersions,
+        address: &Address,
+        asked: Option<Listed>,
+    ) -> Result<Option<RawTable>> {
         let Some(Found { raw: known, mark }) = loaded.get(address, None) else {
             return Ok(None);
         };
         let (stream, version) = (&address.stream, known.version);
-        let mut listed = self.list_log(stream).await?;
+        // While this reader waited, a later listing can have led to a later version.
+        let asked = asked.filter(|listed| listed.last() >= Some(version));
+        let mut listed = match asked {
+            Some(listed) => listed,
+            None => self.list_log(stream).await?,
+        };
         if listed.mark(version) == Some(mark) {
             if listed.last() == Some(version) {
                 return Ok(Some(known));

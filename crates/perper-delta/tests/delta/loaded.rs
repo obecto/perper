@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use perper_core::identity::PublishConfig;
 use perper_delta::Error;
 use perper_delta::catalog::DatasetDefinition;
-use perper_delta::loaded::LoadedVersions;
+use perper_delta::loaded::{LargeTable, LoadedVersions};
 use perper_delta::maintenance::{MaintenanceConfig, VacuumOptions};
 use perper_delta::publisher::Publisher;
 use perper_delta::reader::{History, ScanRequest};
@@ -453,6 +453,46 @@ async fn readers_at_the_same_time_read_the_log_once() {
         }
         assert_eq!(client.entries(), alone.entries(), "{version:?}");
     }
+}
+
+/// Each would make a state of its own from the newer entries.
+#[tokio::test(flavor = "multi_thread")]
+async fn readers_at_the_same_time_read_newer_entries_once() {
+    let (world, mut publisher, _) = filled(4).await;
+    let client = Client::new(&world, "team", &LoadedVersions::new(ENOUGH));
+    client.loose.snapshot(None).await.unwrap().unwrap();
+    let new = extend(&world, &mut publisher, 40).await;
+    client.requests();
+
+    // All have found the newer entry before one of them may read it.
+    let (reached, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let pause = Fault::Pause {
+        reached: Arc::clone(&reached),
+        go_on: Arc::clone(&go_on),
+    };
+    let fault = (format!("_delta_log/{new:020}.json"), pause);
+    client.script.lock().unwrap().read_faults.push(fault);
+    let readers: Vec<_> = (0..8)
+        .map(|_| {
+            let history = client.loose.clone();
+            tokio::spawn(async move { history.snapshot(None).await })
+        })
+        .collect();
+    reached.notified().await;
+    let listings = || {
+        let script = client.script.lock().unwrap();
+        let requests = script.requests.iter();
+        requests.filter(|one| one.starts_with("LIST ")).count()
+    };
+    while listings() < 8 {
+        tokio::task::yield_now().await;
+    }
+    go_on.notify_one();
+    for reader in readers {
+        let found = reader.await.unwrap().unwrap().unwrap();
+        assert_like_fresh(&world, &found, None).await;
+    }
+    assert_eq!(client.entries(), [new, new]);
 }
 
 /// A fixed version does not keep what leads to a newer one, so those who ask
@@ -1015,4 +1055,103 @@ async fn what_is_remembered_has_a_limit_and_can_be_forgotten() {
     let client = Client::new(&world, "team", &none);
     assert!(read(&client, version).await && read(&client, version).await);
     assert_eq!(none.bytes(), 0);
+}
+
+/// The bytes of the latest version, and of a fixed one, which has no state.
+async fn sizes(world: &World, version: u64) -> (u64, u64) {
+    let size = async |asked| {
+        let loaded = LoadedVersions::new(ENOUGH);
+        let client = Client::new(world, "team", &loaded);
+        client.loose.snapshot(asked).await.unwrap().unwrap();
+        loaded.bytes()
+    };
+    (size(None).await, size(Some(version)).await)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_over_the_limit_is_read_once() {
+    let (world, mut publisher, version) = filled(6).await;
+    let (large, _) = sizes(&world, version).await;
+    let loaded = LoadedVersions::new(large / 2);
+    let client = Client::new(&world, "team", &loaded);
+    let alone = Client::new(&world, "team", &LoadedVersions::new(ENOUGH));
+    alone.loose.snapshot(None).await.unwrap().unwrap();
+
+    // Also by readers that come at the same time.
+    let readers: Vec<_> = (0..8)
+        .map(|_| {
+            let history = client.loose.clone();
+            tokio::spawn(async move { history.snapshot(None).await })
+        })
+        .collect();
+    for reader in readers {
+        reader.await.unwrap().unwrap().unwrap();
+    }
+    assert_eq!(client.entries(), alone.entries());
+    client.loose.snapshot(None).await.unwrap().unwrap();
+    let requests = client.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].starts_with("LIST "), "{requests:?}");
+
+    let new = extend(&world, &mut publisher, 60).await;
+    let found = client.loose.snapshot(None).await.unwrap().unwrap();
+    assert_like_fresh(&world, &found, None).await;
+    assert_eq!(client.entries(), [new, new]);
+    // It has taken the place of the one before it.
+    assert_eq!(loaded.bytes(), sizes(&world, new).await.0);
+
+    // Each table is told once, with the files for its rows and its service files.
+    let [told] = loaded.take_large_tables()[..] else {
+        panic!("not one table");
+    };
+    let fresh = World::reopen(&world, "team", "fresh");
+    let fresh = History::<i64>::new(&fresh, definition("A").stream()).without_pins();
+    let fresh = fresh.snapshot(Some(version)).await.unwrap().unwrap();
+    assert_eq!((told.stream, told.bytes), (*found.stream(), large));
+    assert!(told.files > fresh.files().len(), "{told:?}");
+    extend(&world, &mut publisher, 70).await;
+    client.loose.snapshot(None).await.unwrap().unwrap();
+    loaded.clear();
+    client.loose.snapshot(None).await.unwrap().unwrap();
+    assert_eq!(loaded.take_large_tables(), Vec::<LargeTable>::new());
+}
+
+/// A table under another access scope is another one here.
+#[tokio::test]
+async fn a_version_over_the_limit_leaves_the_others_and_is_the_only_one_of_its_kind() {
+    let (world, _publisher, version) = filled(12).await;
+    let (large, small) = sizes(&world, version).await;
+    let limit = 2 * small;
+    assert!(large > limit);
+    let loaded = LoadedVersions::new(limit);
+    let clients =
+        ["one", "two", "three", "four", "five"].map(|scope| Client::new(&world, scope, &loaded));
+    let [one, two, three, four, five] = &clients;
+    let read = async |client: &Client, asked| {
+        client.requests();
+        client.loose.snapshot(asked).await.unwrap().unwrap();
+        !client.entries().is_empty()
+    };
+    assert!(read(one, Some(version)).await && read(two, Some(version)).await);
+    assert_eq!(loaded.take_large_tables().len(), 0);
+    // The small ones are older, and they stay.
+    assert!(read(three, None).await);
+    assert_eq!(loaded.bytes(), 2 * small + large);
+    assert!(!read(one, Some(version)).await && !read(two, Some(version)).await);
+    assert!(!read(three, None).await);
+
+    // Another large one takes the place of the first one and of no other.
+    assert!(read(four, None).await);
+    assert_eq!(loaded.bytes(), 2 * small + large);
+    assert!(!read(one, Some(version)).await && !read(two, Some(version)).await);
+    assert!(!read(four, None).await);
+    assert!(read(three, None).await);
+    assert_eq!(loaded.take_large_tables().len(), 2);
+
+    // The small ones still share the limit, also when the large one is older.
+    assert!(!read(one, Some(version)).await && !read(two, Some(version)).await);
+    assert!(read(five, Some(version)).await);
+    assert_eq!(loaded.bytes(), 2 * small + large);
+    assert!(!read(three, None).await);
+    assert!(!read(two, Some(version)).await && read(one, Some(version)).await);
 }
