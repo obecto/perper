@@ -1208,6 +1208,11 @@ not keep some Arrow types, such as lists of a fixed size. Before Perper publishe
 reads the file back and compares its content with the files that it replaces. In the log, the
 operation has the usual name `OPTIMIZE`.
 
+The log entries of early versions of Perper have no SHA-256. Before such a file is replaced, its
+rows are compared with the number and the checksum of the rows that were recorded for the published
+intervals. If they differ, the operation stops with an error that names the file, and nothing is
+replaced. For this, Perper may also read other files that can have rows of the same intervals.
+
 The actual size of a closed file is taken from the Delta log. A file counts as small if its size is
 **below half** of the target. With a target of 16 MiB, the threshold is 8 MiB. With a target of 32
 MiB, it becomes 16 MiB. A file exactly at the threshold is not counted. There is no separate setting

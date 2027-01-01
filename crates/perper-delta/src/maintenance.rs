@@ -400,15 +400,23 @@ impl<K: DurableKey> Snapshot<K> {
             .map(|(file, _)| (file.path.as_str(), file))
             .collect();
         let mut batches = Vec::new();
+        let mut unproven = Vec::new();
         let mut replaced = Vec::new();
         for path in paths {
             let file = by_path.get(path.as_str()).ok_or_else(|| {
                 Error::InvalidInput(format!("{path} is not active in {}", self.version()))
             })?;
             let local = self.fetch_data(file, Unrecorded::Download).await?;
-            batches.push(read_data(local, path, schema)?);
+            let rows = read_data(local, path, schema)?;
+            if file.sha256.is_none() {
+                unproven.push((*file, rows.clone()));
+            }
+            batches.push(rows);
             replaced.push((path.clone(), file.size_bytes));
         }
+        // The merged file gets a digest, which vouches for these rows for good.
+        self.prove_rows(&unproven).await?;
+        drop(unproven);
         let rows = sort_rows::<K>(&concat(&schema.data_file_schema(), &batches)?, schema)?;
         drop(batches);
         let before = self.digest(&rows)?;

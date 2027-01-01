@@ -160,6 +160,18 @@ impl<K: DurableKey> Snapshot<K> {
             .collect()
     }
 
+    /// The rows that the service records say the keys of a published part have
+    /// now: its own, and the late ones that no correction has replaced. Reads
+    /// no rows.
+    pub(crate) fn recorded_content(&self, part: &Part<K>) -> RowSetDigest {
+        let mut content = RowSetDigest::recorded(part.rows, &part.checksum);
+        self.late_rows(&part.partition)
+            .filter(|(_, row)| part.interval.contains_key(&row.key))
+            .filter(|(record, row)| !self.is_replaced(record, &row.key))
+            .for_each(|(_, row)| content.merge(&RowSetDigest::recorded(1, &row.checksum)));
+        content
+    }
+
     /// Reads the content of an interval and tells late rows apart.
     pub(crate) async fn published_content(
         &self,
@@ -618,9 +630,7 @@ impl<K: DurableKey> Publisher<K> {
         let now = snapshot.storage().clock().wall_millis();
         let (mut actions, mut kept) = (Vec::new(), Vec::new());
         for (file, _) in snapshot.files() {
-            let is_near = Interval::closed(file.min_key.clone(), file.max_key.clone())
-                .is_ok_and(|keys| keys.intersects(&part.interval));
-            if !is_near || !file.may_hold(&part.partition.0) {
+            if !file.may_hold_keys(&part.partition.0, &part.interval) {
                 continue;
             }
             let local = snapshot.fetch_data(file, Unrecorded::Download).await?;

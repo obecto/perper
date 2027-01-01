@@ -16,6 +16,7 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesBuilder};
 use perper_core::identity::Digest;
+use perper_core::interval::Interval;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -251,6 +252,12 @@ impl<K: DurableKey> DataFile<K> {
     pub(crate) fn may_hold(&self, partition: &str) -> bool {
         *self.min_partition <= *partition && *partition <= *self.max_partition
     }
+
+    /// Whether the statistics allow rows of `partition` with keys in `interval`.
+    pub(crate) fn may_hold_keys(&self, partition: &str, interval: &Interval<K>) -> bool {
+        let keys = Interval::closed(self.min_key.clone(), self.max_key.clone());
+        keys.is_ok_and(|keys| keys.intersects(interval)) && self.may_hold(partition)
+    }
 }
 
 fn new_add(
@@ -454,7 +461,8 @@ pub(crate) fn open_data(
     path: &str,
     schema: &DatasetSchema,
 ) -> Result<ParquetRecordBatchReader> {
-    Ok(data_reader(file, path, schema, PageIndexPolicy::Skip)?.build()?)
+    let builder = data_reader(file, path, schema, PageIndexPolicy::Skip)?;
+    builder.build().map_err(|error| Error::corrupt(path, error))
 }
 
 /// Opens a data file and checks that it has the columns of the dataset.
@@ -465,7 +473,8 @@ pub(crate) fn data_reader(
     page_index: PageIndexPolicy,
 ) -> Result<ParquetRecordBatchReaderBuilder<File>> {
     let options = ArrowReaderOptions::new().with_page_index_policy(page_index);
-    let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(file, options)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(file, options)
+        .map_err(|error| Error::corrupt(path, error))?;
     if builder.schema().fields() != schema.data_file_schema().fields() {
         return Err(Error::corrupt(path, "the columns differ from the dataset"));
     }
@@ -474,7 +483,9 @@ pub(crate) fn data_reader(
 
 /// Reads all rows of a data file.
 pub(crate) fn read_data(file: File, path: &str, schema: &DatasetSchema) -> Result<RecordBatch> {
-    let batches = open_data(file, path, schema)?.collect::<Result<Vec<_>, _>>()?;
+    let batches = open_data(file, path, schema)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| Error::corrupt(path, error))?;
     concat(&schema.data_file_schema(), &batches)
 }
 

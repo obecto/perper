@@ -42,6 +42,14 @@ impl RowSetDigest {
         Digest::from_bytes(bytes)
     }
 
+    /// The set that a service record describes.
+    pub(crate) fn recorded(rows: u64, checksum: &Digest) -> Self {
+        Self {
+            limbs: limbs(checksum.as_bytes()),
+            rows,
+        }
+    }
+
     /// Adds the rows of another set.
     pub fn merge(&mut self, other: &Self) {
         self.add_limbs(other.limbs);
@@ -64,14 +72,10 @@ impl RowSetDigest {
 
     fn of_row(encoded: &[u8]) -> Self {
         let hash: [u8; 32] = Sha256::digest(encoded).into();
-        let mut limbs = [0_u64; 4];
-        for (limb, chunk) in limbs.iter_mut().zip(hash.chunks_exact(8)) {
-            *limb = chunk
-                .iter()
-                .rev()
-                .fold(0, |value, byte| (value << 8) | u64::from(*byte));
+        Self {
+            limbs: limbs(&hash),
+            rows: 1,
         }
-        Self { limbs, rows: 1 }
     }
 
     fn add_limbs(&mut self, other: [u64; 4]) {
@@ -83,6 +87,18 @@ impl RowSetDigest {
             carry = first || second;
         }
     }
+}
+
+/// The little-endian number in a digest, the lowest limb first.
+fn limbs(bytes: &[u8; 32]) -> [u64; 4] {
+    let mut limbs = [0_u64; 4];
+    for (limb, chunk) in limbs.iter_mut().zip(bytes.chunks_exact(8)) {
+        *limb = chunk
+            .iter()
+            .rev()
+            .fold(0, |value, byte| (value << 8) | u64::from(*byte));
+    }
+    limbs
 }
 
 impl fmt::Display for RowSetDigest {
@@ -262,6 +278,8 @@ mod tests {
             one_by_one.merge(row);
         }
         assert_eq!((folded, folded.rows()), (one_by_one, 1000));
+        let recorded = RowSetDigest::recorded(folded.rows(), &folded.checksum());
+        assert_eq!(recorded, folded);
     }
 
     #[test]

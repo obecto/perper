@@ -11,6 +11,7 @@ mod integrity;
 mod loaded;
 mod maintenance;
 mod protecting;
+mod proving;
 mod publishing;
 mod racing;
 mod reading;

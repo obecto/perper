@@ -37,6 +37,7 @@ mod filter;
 pub mod lease;
 pub mod loaded;
 pub mod maintenance;
+mod proof;
 pub mod publisher;
 pub mod reader;
 mod receipts;

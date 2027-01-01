@@ -183,9 +183,23 @@ fn check_file<K: DurableKey>(
             "the SHA-256 is {found} instead of {expected}"
         )));
     }
+    let batches = open_data(local, &file.path, schema)?;
+    check_statistics(
+        file,
+        schema,
+        batches.map(|batch| batch.map_err(|error| corrupt(error.to_string()))),
+    )
+}
+
+/// Compares all rows of a file with the statistics in its description.
+pub(crate) fn check_statistics<K: DurableKey>(
+    file: &DataFile<K>,
+    schema: &DatasetSchema,
+    batches: impl IntoIterator<Item = Result<RecordBatch>>,
+) -> Result<()> {
     let mut actual: Option<DataFile<K>> = None;
-    for batch in open_data(local, &file.path, schema)? {
-        let batch = batch.map_err(|error| corrupt(error.to_string()))?;
+    for batch in batches {
+        let batch = batch?;
         let keys = K::from_array(batch.column(schema.key_index()))?;
         let partitions = logical_column(&batch)?;
         let Some(first) = keys.first() else { continue };
@@ -201,7 +215,10 @@ fn check_file<K: DurableKey>(
         actual.widen(keys, partitions);
     }
     if actual.as_ref() != Some(file) {
-        return Err(corrupt("the statistics do not match the rows".into()));
+        return Err(Error::corrupt(
+            &file.path,
+            "the statistics do not match the rows",
+        ));
     }
     Ok(())
 }
@@ -214,9 +231,11 @@ pub(crate) struct PartDigests<'a, K> {
 }
 
 impl<'a, K: DurableKey> PartDigests<'a, K> {
-    pub(crate) fn new(parts: &'a [Part<K>]) -> Self {
+    pub(crate) fn new(parts: impl IntoIterator<Item = &'a Part<K>>) -> Self {
         let mut by_partition: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for (index, part) in parts.iter().enumerate() {
+        let mut digests = Vec::new();
+        for (index, part) in parts.into_iter().enumerate() {
+            digests.push(RowSetDigest::default());
             let partition = by_partition.entry(part.partition.0.as_str()).or_default();
             partition.push((&part.interval, index));
         }
@@ -225,7 +244,7 @@ impl<'a, K: DurableKey> PartDigests<'a, K> {
         }
         Self {
             parts: by_partition,
-            digests: vec![RowSetDigest::default(); parts.len()],
+            digests,
         }
     }
 
