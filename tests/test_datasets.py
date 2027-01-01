@@ -692,15 +692,14 @@ def test_a_client_closed_while_the_owner_stands_still_takes_nothing_over(storage
             waiting = asyncio.create_task(other.ensure_data(0, 9))
             await asyncio.sleep(0.2)
         if when == "taking over":
-            history, closing = other._history(), []
+            load, closing = other._load, []
 
-            class Late:
-                async def snapshot(self):
-                    # The new run exists, but does not own the table yet.
-                    closing.append(asyncio.ensure_future(other.close()))
-                    return await history.snapshot()
+            async def late():
+                # The new run exists, but does not own the table yet.
+                closing.append(asyncio.ensure_future(other.close()))
+                return await load()
 
-            other._history = Late
+            other._load = late
             await until(lambda: closing)
             await closing[0]
         else:

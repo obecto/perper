@@ -41,9 +41,10 @@ pub struct StorageConfig {
     /// The local directory for cached immutable objects. Its real path is taken
     /// when the storage is opened.
     pub cache_dir: PathBuf,
-    /// The size the cache is trimmed to. Unlimited when absent. Every further
-    /// process that adds to the same directory can exceed it by a fiftieth, and
-    /// copies that are being stored at the moment can exceed it for that time.
+    /// The size the cache is trimmed to. Unlimited when absent. If all processes
+    /// that add to the same directory have the same limit, each one after the first
+    /// can exceed it by a fiftieth. Copies that are being stored at the moment can
+    /// exceed it for that time.
     pub cache_max_bytes: Option<u64>,
     /// How long the files of an open snapshot stay protected after its process
     /// died. Leases are renewed three times within this time. At least four

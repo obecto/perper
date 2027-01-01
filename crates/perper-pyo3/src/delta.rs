@@ -284,7 +284,8 @@ impl StorageConfig {
     }
 }
 
-/// About how much memory the loaded versions of a process may take.
+/// About how much memory the loaded versions of a process may take, beside one
+/// that is bigger than this alone.
 const MAX_LOADED_BYTES: u64 = 256 * 1024 * 1024;
 
 /// The versions that this process has loaded, through any storage. Only used
@@ -309,6 +310,16 @@ fn loaded_versions(py: Python<'_>) -> LoadedVersions {
 #[pyfunction]
 pub(crate) fn forget_loaded_versions(py: Python<'_>) {
     loaded_versions(py).clear();
+}
+
+/// The tables whose loaded version was found to be over the limit alone since the
+/// last call, each once: the stream, the number of files and the bytes in memory.
+#[pyfunction]
+pub(crate) fn take_large_tables(py: Python<'_>) -> Vec<(LogicalStreamId, usize, u64)> {
+    let found = loaded_versions(py).take_large_tables().into_iter();
+    found
+        .map(|table| (LogicalStreamId(table.stream), table.files, table.bytes))
+        .collect()
 }
 
 /// An open storage. Opening it reaches no store; the first operation does.

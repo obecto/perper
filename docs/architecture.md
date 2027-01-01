@@ -1105,7 +1105,9 @@ attempts can repeat physical work. External actions of the client remain its own
     protection, and only of the log with protection. The protection itself has requests of its own
     too;
   - for the latest version the log is listed. If there is none newer than the highest known one,
-    nothing else is read. Otherwise only the newer commits are read and the log is listed once more;
+    nothing else is read. Otherwise only the newer commits are read and the log is listed once more.
+    Of several readers in the process, one reads them, and the others wait and take what it has
+    found if that is no older than their own listing;
   - rows are checked as before: SHA-256 of every file each time it is opened;
   - with the latest version, and when reading with protection, a missing service file may be noticed
     only the next time the log is loaded. The rows returned are correct. A missing file with rows is
@@ -1117,11 +1119,23 @@ attempts can repeat physical work. External actions of the client remain its own
   - an error is not remembered, and a process created with `fork` starts without remembered
     versions.
 
-  Up to about 256 MiB is remembered, and the least recently used goes first. It holds no connection
-  to the storage: that comes from the reader. A table with 125 versions and 126 files takes about
-  0.1 MiB for a fixed version, and 1.4 to 2.9 MiB (with 2 and 61 columns) for the latest known one:
-  only that one keeps the state of delta-rs from which a newer version is reached. So if the latest
-  version is asked for after a fixed one, and it is newer, the whole log is read once more.
+  Up to about 256 MiB is remembered, and the least recently used goes first. A version that is
+  bigger than that alone, with some 16,000 files, does not count towards it and pushes nothing out.
+  Only one such version is remembered, the last one: its reader needs that memory anyway, and
+  without a limit on their number there would be none on the memory. So at most 256 MiB and the
+  biggest version are remembered. That is no limit on the memory of the process: a new version is
+  built before the one before it is forgotten, several tables can be loaded at the same time, and
+  snapshots in use keep what they hold. Two such tables that are read in turn are loaded from the
+  beginning each time. The process writes one warning for each such table, with the number of its
+  files, to the log `perper.dataset`. If many of the files are small, whoever writes the table can
+  join them in its maintenance (§5.5). When a newer version takes the place of a big one, the older
+  one is forgotten, also when somebody has asked for it by its number. Whoever asks for that number
+  again loads it once more. Then it is remembered like any other fixed version, and a newer one
+  alone is no reason to forget it. What is remembered holds no connection to the storage: that comes
+  from the reader. A table with 125 versions and 126 files takes about 0.1 MiB for a fixed version,
+  and 1.4 to 2.9 MiB (with 2 and 61 columns) for the latest known one: only that one keeps the state
+  of delta-rs from which a newer version is reached. So if the latest version is asked for after a
+  fixed one, and it is newer, the whole log is read once more.
   `perper.forget_loaded_versions()` clears what is remembered. A Rust program turns this on itself
   with `Storage::remembering`.
 - **Fixed inputs.** With `input_versions={"measurements": 9}` in `find_gaps` and `to_stream`,
