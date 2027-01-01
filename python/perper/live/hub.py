@@ -391,7 +391,8 @@ class _Entry:
         marks = _Marks(**meta["marks"])
         position, keys = tuple(meta["position"]), tuple(meta["keys"])
         known = {**meta, "marks": marks, "position": position, "keys": keys}
-        known.setdefault("complete", _LAST_KEY)  # An earlier release did not note it.
+        if meta["kind"] == "gap":
+            known.setdefault("complete", _LAST_KEY)  # An earlier release did not note it.
         return cls(**known, rows=rows, number=number)
 
     def encode(self) -> bytes:
@@ -1547,9 +1548,7 @@ class LiveHub:
             lanes[partition] = None if None in starts else min(starts)
             ends = [_known_in(state).get(partition) for state, *_ in parts]
             known[partition] = max((key for key in ends if key is not None), default=None)
-        facts = {}
-        for state, *_ in parts:
-            facts |= _facts_in(state, known)
+        facts = joined_facts(*(_facts_in(state, known) for state, *_ in parts))
         state = {"shards": begun, "lanes": lanes, "known": known, **_noted(facts), "applied": 0}
         stops = [_Stop(0, *pair, through) for pair, through in dropped.items()]
         return state, joined, [entry for *_, owed in parts for entry in owed], stops
@@ -1724,11 +1723,10 @@ class LiveHub:
                         first, through = firsts.get(shard.name), shard.dropped.get(partition)
                         if first is not None and first - 1 > max(begun, _least(through)):
                             shard.dropped[partition] = first - 1
-        for name, fact in {**rest.facts, **_facts_in(state, known)}.items():
-            found = self._still_waiting_of(name, *fact)
-            self._facts |= found
-            if name in rest.facts:
-                self._left_facts |= found.keys()
+        left = [self._still_waiting_of(name, *fact) for name, fact in rest.facts.items()]
+        self._left_facts = frozenset(name for facts in left for name in facts)
+        left += [self._still_waiting_of(n, *f) for n, f in _facts_in(state, known).items()]
+        self._facts = joined_facts(*left)
         for gap in events.gaps_among(_texts(self._facts)).values():
             self._losses.declare(gap)
         self._next_number = self._applied = state["applied"]
@@ -2400,7 +2398,7 @@ class LiveHub:
                 gap = replace(earlier, to_key=gap.to_key)
                 self._facts[name] = (self._facts[name][0], gap.to_fact())
                 return
-        self._facts[gap.own_name] = (entry.complete, gap.to_fact())
+        self._facts = joined_facts(self._facts, {gap.own_name: (entry.complete, gap.to_fact())})
 
     def _counted(self, entry: _Entry) -> list[_Entry]:
         """A new loss in parts, each with its occurrence, so that they are still the
@@ -2925,7 +2923,8 @@ class LiveHub:
         if left == [gap]:
             return
         del self._facts[name]
-        self._facts.update({part.own_name: (complete, part.to_fact()) for part in left})
+        parts = {part.own_name: (complete, part.to_fact()) for part in left}
+        self._facts = joined_facts(self._facts, parts)
         if name in self._left_facts:
             self._left_facts = self._left_facts - {name} | {part.own_name for part in left}
 
@@ -3332,6 +3331,25 @@ def _facts_in(
         gaps = events.gaps_among(facts)
         complete = {name: _least(known.get(gap.partition)) for name, gap in gaps.items()}
     return {name: (complete.get(name, events.BEFORE_ALL), text) for name, text in facts.items()}
+
+
+def joined_facts(*several: _Waiting) -> dict[str, tuple[int, str | None]]:
+    """What waits in several places. Two gaps with one name become one that says all that
+    either of them does: it goes as far as the longer one, and the table can have its keys
+    without it as far as it can have those of one of them. Of other facts the last counts."""
+    found: dict[str, tuple[int, str | None]] = {}
+    for facts in several:
+        gaps = events.gaps_among(_texts(facts))
+        for name, (complete, text) in facts.items():
+            gap = gaps.get(name)
+            if gap is not None and (name := gap.own_name) in found:
+                before, earlier = found[name]
+                [other] = events.gaps_among({name: earlier}).values()
+                # One can say nothing of the keys after it.
+                complete = max(min(before, other.to_key), min(complete, gap.to_key))
+                text = other.joined(gap).to_fact()
+            found[name] = complete, text
+    return found
 
 
 def _without_partition(facts: _Waiting, partition: str) -> dict[str, tuple[int, str | None]]:

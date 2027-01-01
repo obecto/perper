@@ -72,6 +72,7 @@ from perper.live.hub import (
     LiveTerms,
     ShardReport,
     covered_parts,
+    joined_facts,
     live_role,
     private_client,
 )
@@ -1173,8 +1174,7 @@ class _Run:
         found = [key for key in list(_RESTS) if key[0] == own]
         rests = [_RESTS.pop(key, LiveRest()) for key in found]
         spans = {span for rest in rests for span in rest.spans}
-        facts = {name: value for rest in rests for name, value in rest.facts.items()}
-        rest = LiveRest(tuple(sorted(spans)), facts)
+        rest = LiveRest(tuple(sorted(spans)), joined_facts(*(rest.facts for rest in rests)))
         rest = self._remember(next(iter(attempts.values()))[0], rest)
         earlier: list[Gap] = []
         if self._publisher is not None and not self._dataset._producer.identity:

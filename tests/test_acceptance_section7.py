@@ -450,8 +450,11 @@ def test_a_full_journal_declares_what_is_missing(place):
         await until(lambda: published_through(dataset, 199, "p"))
         place.desk.send("a", [400, 2])
         await listener.until(lambda l: 2 in l.seqs)
-        [declared] = await dataset.declared_gaps()
-        assert (declared.to_key, declared.reason) == (200, "overflow")
+        await until(lambda: published_through(dataset, 200, "p"))
+        # The last key came into the table later than the others, with a gap of its own.
+        declared, last = sorted(await dataset.declared_gaps(), key=lambda gap: gap.from_key)
+        assert (declared.to_key, declared.reason) == (199, "overflow")
+        assert (last.from_key, last.to_key, last.reason) == (200, 200, "overflow")
         given = [value["seq"] - 1000 for _, value in listener.rows if value["seq"] > 1000]
         # Every record was given or is declared.
         assert given == list(range(1, declared.from_key)) and 0 < len(given) < 200

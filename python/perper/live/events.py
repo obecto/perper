@@ -114,7 +114,7 @@ class Gap:
         # One stands for all with the same name.
         same = {gap.own_name: gap for gap in sorted(declared, key=lambda gap: gap.to_key)}
         parts = self.beyond(declared)
-        return [same[p.own_name]._joined(p) if p.own_name in same else p for p in parts]
+        return [same[p.own_name].joined(p) if p.own_name in same else p for p in parts]
 
     def beyond(self, known: Iterable[Gap]) -> list[Gap]:
         """The parts of this gap that are in no known one of the same loss."""
@@ -151,7 +151,8 @@ class Gap:
         """Whether records of all these symbols may be missing. None are all."""
         return not self.symbols or (bool(symbols) and set(symbols) <= set(self.symbols))
 
-    def _joined(self, other: Gap) -> Gap:
+    def joined(self, other: Gap) -> Gap:
+        """One gap for two that begin with the same key."""
         both = self.symbols and other.symbols
         symbols = tuple(dict.fromkeys([*self.symbols, *other.symbols])) if both else ()
         return replace(self, to_key=max(self.to_key, other.to_key), symbols=symbols)

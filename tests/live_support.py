@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import gc
+import json
 import types
 from collections import defaultdict
 
@@ -12,6 +13,7 @@ from perper import LocalBackend, PublishConfig, StorageConfig, VirtualDataset, V
 from perper.errors import StorageError
 from perper.live import LiveConfig, LiveRows, LiveShard, Rows
 from perper.live.hub import LiveHub
+from perper.live.journal import JournalFull
 
 END = object()
 
@@ -244,6 +246,21 @@ async def fill_journal(hub, wire, key, shard="default", seq=None):
         if hub.counts["overflows"] > overflows:
             return kept
         kept.append((key, record[1]["seq"], record[1]["x"]))
+
+
+def leave_no_room(hub):
+    """Lets the journal have no more records, and its note no more than it has now. Only for
+    partitions that others take over there is always room. Returns what was refused."""
+    refused = []
+
+    def append(records, _):
+        refused.append(records)
+        raise JournalFull("there is no room")
+
+    journal, stops = hub._journal, len(json.dumps(hub._stops()))
+    journal.append = append
+    hub._stops_room = journal.note_bytes - len(journal._note) + stops
+    return refused
 
 
 @contextlib.contextmanager
