@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import gc
 import json
+import os
 import types
 from collections import defaultdict
 
@@ -270,7 +271,8 @@ def fill_note(hub):
 
 def watch(hub):
     """Returns whether the hub waits for its sources. Until then it is not done with what it
-    has taken, of which it can have applied a part."""
+    has taken, of which it can have applied a part. If one step is several batches, the answer
+    can be yes for a moment between two of them."""
     inbox, take, waiting = hub._inbox, hub._inbox.take, []
 
     async def taken():
@@ -286,6 +288,8 @@ def watch(hub):
 @contextlib.contextmanager
 def outage(data):
     """Nothing can be stored below a directory, or read from it."""
+    if os.geteuid() == 0:
+        raise RuntimeError("root can use a directory without permissions: run as another user")
     mode = data.stat().st_mode
     data.chmod(0)  # At once, so that nobody makes the directory anew meanwhile.
     try:

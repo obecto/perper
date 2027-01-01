@@ -1105,6 +1105,16 @@ def crash(script, *args):
     assert crashed.returncode == 7
 
 
+def crash_in_an_outage(script, tmp_path, *args):
+    """The same for one that ends while the storage is away. Afterwards it is there again, also
+    if the script has failed."""
+    try:
+        crash(script, tmp_path, *args)
+    finally:
+        if (data := tmp_path / "data").exists():
+            data.chmod(0o700)
+
+
 def test_what_was_given_survives_a_crash(tmp_path):
     crash(CRASH, tmp_path)
     worker = LiveOnly.with_wire()
@@ -3601,8 +3611,7 @@ def test_a_crash_without_any_room_loses_and_adds_nothing(tmp_path, number):
     """The journal is full and the storage is gone. The capture tells only of losses that
     the note has as they are. If there are too many, it waits."""
     keys = [10, 13, 16, 19, 22, 25] if number == 6 else far_keys(number)
-    crash(SATURATED, tmp_path, *keys)
-    (tmp_path / "data").chmod(0o700)
+    crash_in_an_outage(SATURATED, tmp_path, *keys)
     told = ast.literal_eval((tmp_path / "told").read_text())
     if number == 6:
         lost = [(10, 10, "overflow", 1), *((key, key, "overflow", 0) for key in keys[1:])]
@@ -4055,8 +4064,7 @@ asyncio.run(main())
 
 def test_a_late_row_outlives_a_crash_without_the_storage(tmp_path):
     """The journal knows of it before the wait for the storage begins."""
-    crash(CRASH_WITHOUT_STORAGE, tmp_path)
-    (tmp_path / "data").chmod(0o700)
+    crash_in_an_outage(CRASH_WITHOUT_STORAGE, tmp_path)
     history = {5: [row(5)[1]], 25: [row(25, x="x" * 30_000)[1]]}
     worker = WithHistory.with_wire(history=history)
 

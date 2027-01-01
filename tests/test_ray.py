@@ -5,6 +5,7 @@ to one that runs already.
 """
 
 import asyncio
+import contextlib
 import hashlib
 import itertools
 import json
@@ -407,8 +408,10 @@ def test_the_work_for_a_client_that_vanished_is_stopped(cluster, desk):
             here = parts(desk, gated=True)
             assert len((await here.status())["requests"]) == 1
         finally:
-            client.kill()
-            assert await client.wait() == -signal.SIGKILL
+            with contextlib.suppress(ProcessLookupError):  # It has ended on its own.
+                client.kill()
+            ended = await client.wait()
+        assert ended == -signal.SIGKILL
         await until(lambda: desk.of("cancelled") == [(0, 9)], 10)
         assert (await here.status())["coordinator"]["expired_leases"] == 1
 
