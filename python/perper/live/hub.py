@@ -3167,12 +3167,15 @@ class LiveHub:
         """The keys to read again now, each time up to the last published one. Those
         after it wait until they are published, or until nothing more comes: then what
         is still not published is left to the history. The keys of the late rows that
-        the pump waits for are read only if the capture ends before they are published."""
+        the pump waits for are read only if the capture ends before they are published.
+        Those of a partition that is not captured here stay in the note of the journal."""
         if self._apart is not None:
             return []
         due = []
         for entry in self._owed:
-            lane, (first, last) = self._lanes[entry.partition], entry.keys
+            if (lane := self._lanes.get(entry.partition)) is None:
+                continue
+            first, last = entry.keys
             is_over = lane.has_ended() and lane.base is None and not lane.waits
             through = last if is_over else min(last, lane.known_through)
             if first <= through:

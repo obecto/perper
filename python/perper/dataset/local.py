@@ -18,6 +18,7 @@ import logging
 import os
 import threading
 import time
+import uuid
 import weakref
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Coroutine, Iterable, Mapping
@@ -94,8 +95,11 @@ def _log() -> logging.Logger:
 #: capture and of the maintenance.
 LATE_ATTEMPTS = 1 << 41
 #: What live captures still have to do, see :class:`perper.live.hub.LiveRest`, by
-#: the table and the attempt that captures it. It outlives their runs and backends.
-_RESTS: dict[tuple[Any, _core.AttemptId], LiveRest] = {}
+#: the table and who captures it: a run and the attempt in it. Runs of one table can
+#: have the same attempts. It outlives the runs and their backends.
+_RESTS: dict[tuple[Any, Any], LiveRest] = {}
+#: Held for every change of it. The backends can be in several threads.
+_RESTS_LOCK = threading.Lock()
 #: How long, in seconds, a client waits before it checks that the loop of its run
 #: still turns.
 _LOOP_CHECK = 1.0
@@ -430,6 +434,29 @@ class _DistantRequest:
             request.run.forget(request)
 
 
+def _keep_rest(key: tuple[Any, Any], rest: LiveRest) -> None:
+    if rest == LiveRest():
+        _RESTS.pop(key, None)
+    else:
+        _RESTS[key] = rest
+
+
+def _take_rests(key: tuple[Any, Any], partitions: Collection[str]) -> LiveRest:
+    """Gives a new hub what earlier ones have left of its partitions. It stays here until the
+    hub says what is done of it: a lost one may have taken it over from others before. What
+    is of other partitions stays where it is. After an error nothing has changed."""
+    with _RESTS_LOCK:
+        found = {k: rest.divided(partitions) for k, rest in _RESTS.items() if k[0] == key[0]}
+        own = [mine for mine, _ in found.values()]
+        spans = {span for rest in own for span in rest.spans}
+        taken = LiveRest(tuple(sorted(spans)), joined_facts(*(rest.facts for rest in own)))
+        taken = taken.shortened()
+        for before, (_, others) in found.items():
+            _keep_rest(before, others)
+        _keep_rest(key, taken)
+    return taken
+
+
 class _Run:
     """The filling of one dataset while somebody needs it."""
 
@@ -490,6 +517,7 @@ class _Run:
         self._keepers: set[Any] = set()
         self._live = None
         self._shards: _core.LiveAssignmentTable | None = None
+        self._id = uuid.uuid4()
         #: The partitions that are captured here, and the claims of their roles.
         self._captured: set[str] = set()
         self._claims: dict[str, _core.RoleClaim] = {}
@@ -1168,17 +1196,7 @@ class _Run:
         partitions = {partition for shard in shards.values() for partition in shard.partitions}
         self._captured |= partitions
         covered = await self.covered(sorted(partitions))
-        # It stays here until the new hub says what is done of it. A lost hub may have
-        # taken it over from others before. What is of other partitions is not for this one.
-        own = (self._storage.location, self._stream_id)
-        rests = []
-        for table, before in [key for key in list(_RESTS) if key[0] == own]:
-            mine, others = _RESTS.get((table, before), LiveRest()).divided(partitions)
-            rests.append(mine)
-            self._remember(before, others)
-        spans = {span for rest in rests for span in rest.spans}
-        rest = LiveRest(tuple(sorted(spans)), joined_facts(*(rest.facts for rest in rests)))
-        rest = self._remember(next(iter(attempts.values()))[0], rest)
+        rest = _take_rests(self._rest_key(next(iter(attempts.values()))[0]), partitions)
         earlier: list[Gap] = []
         if self._publisher is not None and not self._dataset._producer.identity:
             found = await self._earlier_fills(await self._publisher.snapshot())
@@ -1221,20 +1239,19 @@ class _Run:
     async def leave_rest(
         self, attempt: _core.AttemptId, rest: LiveRest, is_over: bool = False
     ) -> LiveRest:
-        rest = self._remember(attempt, rest)
+        key, rest = self._rest_key(attempt), rest.shortened()
+        with _RESTS_LOCK:
+            _keep_rest(key, rest)
         if is_over and rest.spans:
             left = replace(rest, spans=await self._still_owed(rest.spans))
-            rest = self._remember(attempt, left)
+            with _RESTS_LOCK:
+                if _RESTS.get(key) == rest:  # Nobody has taken any of it meanwhile.
+                    _keep_rest(key, left)
+                return _RESTS.get(key, LiveRest())
         return rest
 
-    def _remember(self, attempt: _core.AttemptId, rest: LiveRest) -> LiveRest:
-        rest = rest.shortened()  # It can be that of several hubs.
-        key = ((self._storage.location, self._stream_id), attempt)
-        if rest == LiveRest():
-            _RESTS.pop(key, None)
-        else:
-            _RESTS[key] = rest
-        return rest
+    def _rest_key(self, attempt: _core.AttemptId) -> tuple[Any, Any]:
+        return (self._storage.location, self._stream_id), (self._id, attempt)
 
     async def _still_owed(
         self, spans: tuple[tuple[str, int, int], ...]

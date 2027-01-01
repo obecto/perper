@@ -5,7 +5,9 @@ import contextlib
 import json
 import logging
 import shutil
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from itertools import starmap
 
@@ -32,12 +34,12 @@ from live_support import (
     watch,
 )
 
-from test_live import crash
+from test_live import crash, report_gap
 from test_live_links import hub_of
 from test_live_recovery import LEFT, as_earlier, journal_name, journals, two_of_one, without_news
 
 from perper import LocalBackend
-from perper.dataset.local import _RESTS
+from perper.dataset.local import _RESTS, _Run, _take_rests
 from perper.errors import FencedError, StorageError
 from perper.live import Ended, Gap, LiveConfig, LiveRows, LiveShard, events
 from perper.live.hub import (
@@ -1186,42 +1188,212 @@ def test_a_gap_of_fewer_symbols_than_the_shard_has_now_is_noted(tmp_path):
     run(main())
 
 
+def rests_of(dataset):
+    table = (dataset.storage.location, dataset.stream_id)
+    return [rest for (owner, _), rest in _RESTS.items() if owner == table]
+
+
+async def has_key(dataset, key):
+    return bool(await stored(dataset, key, key))
+
+
+async def finish(dataset, listener):
+    """Ends a capture, and waits until it has left what it did not publish."""
+    await leave(listener)
+    await until(lambda: not dataset._backend._runs)
+    await dataset.close()
+
+
 @pytest.mark.parametrize("what", ["a gap", "a conflict", "keys to read again"])
 def test_what_is_left_of_another_partition_waits_for_its_capture(tmp_path, what):
     """A capture of only one partition does not have the role of the other one, so it does not
     touch what that one still has to do. The next capture with that partition does it."""
-    gap = replace(OPEN, partition="y", shard="two", symbols=("TWO",))
-    conflict = "conflict/y/10"
+    gap = replace(OPEN, partition="default", shard="two", symbols=("TWO",))
+    conflict = "conflict/default/10"
     rest = {
         "a gap": LiveRest(facts={gap.own_name: (11, gap.to_fact())}),
         "a conflict": LiveRest(facts={conflict: (11, "{}")}),
-        "keys to read again": LiveRest(spans=(("y", 6, 6),)),
+        "keys to read again": LiveRest(spans=(("default", 15, 15),)),
     }[what]
 
     async def capture_one(name, shard):
-        worker = LiveOnly.with_wire(live_shards=shards(**{shard: [name]}))
+        members = {"live_shards": shards(**{shard: [name]})}
+        if name == "default" and what == "keys to read again":  # A history has no other one.
+            worker = WithHistory.with_wire(history={15: [row(15)[1]]}, **members)
+        else:
+            worker = LiveOnly.with_wire(**members)
         dataset = live_dataset(tmp_path, worker)
-        table = (dataset.storage.location, dataset.stream_id)
         if name == "x":
-            _RESTS[table, uuid.uuid4()] = rest
+            _RESTS[(dataset.storage.location, dataset.stream_id), uuid.uuid4()] = rest
         listener = await listen(dataset)
         worker.wire.send(give(name, 10), progress(20), shard=shard)
         await until(lambda: is_through(dataset, 20, name))
-        await leave(listener)
-        await until(lambda: not dataset._backend._runs)
+        if name == "default" and what == "keys to read again":
+            await until(lambda: has_key(dataset, 15))
         facts = (await dataset._snapshot(pins=False)).facts
-        gaps = [(g.partition, g.from_key, g.to_key) for g in events.gaps_among(facts).values()]
-        await dataset.close()
-        return gaps, conflict in facts, [r for (owner, _), r in _RESTS.items() if owner == table]
+        found = await gaps_of(dataset, "default"), conflict in facts
+        keys = [key for key, *_ in await stored(dataset, 10, 20, [name])]
+        await finish(dataset, listener)
+        return *found, sorted(keys), rests_of(dataset)
 
     async def main():
-        assert await capture_one("x", "one") == ([], False, [rest])
-        gaps, has_conflict, left = await capture_one("y", "two")
-        assert gaps == ([("y", 13, 20)] if what == "a gap" else [])
+        assert await capture_one("x", "one") == ([], False, [10], [rest])
+        gaps, has_conflict, keys, left = await capture_one("default", "two")
+        assert gaps == ([(13, 20)] if what == "a gap" else [])
         assert has_conflict == (what == "a conflict")
-        assert not any(each.facts.keys() & {conflict} for each in left)
+        assert keys == ([10, 15] if what == "keys to read again" else [10])
+        # Only the keys of the gap that are not complete yet still wait, in the journal.
+        assert left == []
 
     run(main())
+
+
+def test_what_waits_is_kept_while_nobody_has_published_yet(tmp_path):
+    """Until then the columns are not known, and the first attempt of each capture has the
+    same name."""
+
+    def capture(name, shard):
+        members = {"live_shards": shards(**{shard: [name]}), "schema": None}
+        worker = LiveOnly.with_wire(**members)
+        return live_dataset(tmp_path, worker), worker.wire
+
+    async def main():
+        dataset, wire = capture("y", "two")
+        listener, hub = await listen(dataset), hub_of(dataset)
+        names = [*hub._attempts.values()]
+        refused = leave_no_room(hub)
+        wire.send(report_gap(13, 14), shard="two")
+        await until(lambda: refused)
+        await finish(dataset, listener)
+        [rest] = rests_of(dataset)
+        assert [gap.partition for gap in events.gaps_among(_texts(rest.facts)).values()] == ["y"]
+
+        dataset, _ = capture("x", "one")
+        listener = await listen(dataset)
+        assert [*hub_of(dataset)._attempts.values()] == names
+        await finish(dataset, listener)
+        assert rests_of(dataset) == [rest]
+
+        dataset, wire = capture("y", "two")
+        listener = await listen(dataset)
+        wire.send(give("y", 20), progress(25), shard="two")
+        await until(lambda: is_through(dataset, 25, "y"))
+        assert await gaps_of(dataset, "y") == [(13, 14)]
+        await finish(dataset, listener)
+        assert rests_of(dataset) == []
+
+    run(main())
+
+
+def conflicts(*partitions):
+    return LiveRest(facts={f"conflict/{name}/10": (11, "{}") for name in partitions})
+
+
+@pytest.fixture
+def table():
+    """A table of which nobody has left anything."""
+    yield (found := uuid.uuid4())
+    for key in [key for key in _RESTS if key[0] == found]:
+        del _RESTS[key]
+
+
+def left_of(table):
+    return {name: rest for (owner, name), rest in _RESTS.items() if owner == table}
+
+
+def test_two_captures_at_once_do_not_take_the_same(table, monkeypatch):
+    """Their backends are in different threads. The second one begins while the first one looks
+    at what is there."""
+    _RESTS[table, "before"] = conflicts("x", "y", "z")
+    divided, begun, ended = LiveRest.divided, threading.Event(), threading.Event()
+
+    def divide(self, partitions):
+        found = divided(self, partitions)
+        if "x" in partitions:
+            begun.set()
+            ended.wait(0.2)  # In vain, if it has to wait for this one.
+        return found
+
+    monkeypatch.setattr(LiveRest, "divided", divide)
+    with ThreadPoolExecutor() as threads:
+        first = threads.submit(_take_rests, (table, "first"), {"x"})
+        assert begun.wait(20)
+        second = threads.submit(_take_rests, (table, "second"), {"y"})
+        second.add_done_callback(lambda _: ended.set())
+        assert (first.result(), second.result()) == (conflicts("x"), conflicts("y"))
+    own = {"first": conflicts("x"), "second": conflicts("y")}
+    assert left_of(table) == {"before": conflicts("z"), **own}
+
+
+def test_nothing_changes_if_what_is_left_cannot_be_read(table):
+    _RESTS[table, "before"] = conflicts("x", "y")
+    _RESTS[table, "broken"] = LiveRest(facts={"gap2/x/one/source/13/0": (11, "{")})
+    before = left_of(table)
+    with pytest.raises(ValueError):
+        _take_rests((table, "next"), {"x"})
+    assert left_of(table) == before
+
+
+def test_what_is_taken_from_a_capture_that_ends_does_not_come_back(tmp_path, monkeypatch):
+    """Another one begins while the last keys to read again are looked up."""
+    still_owed = _Run._still_owed
+
+    async def main():
+        worker = WithHistory.with_wire(history={})
+        dataset = live_dataset(tmp_path, worker)
+        listener = await listen(dataset)
+        worker.wire.send(row(10), progress(20))
+        await until(lambda: is_through(dataset, 20, "default"))
+        current, hub = run_of(dataset), hub_of(dataset)
+        [attempt] = hub._attempts.values()
+        rest = LiveRest(spans=(("default", 15, 15),))
+        following = current._rest_key("the next one")
+
+        async def look_up(self, spans):
+            assert _take_rests(following, {"default"}) == rest
+            return await still_owed(self, spans)
+
+        monkeypatch.setattr(_Run, "_still_owed", look_up)
+        assert await current.leave_rest(attempt, rest, True) == LiveRest()
+        assert rests_of(dataset) == [rest]
+        del _RESTS[following]
+        monkeypatch.undo()
+        assert await current.leave_rest(attempt, rest, True) == rest
+        await current.leave_rest(attempt, LiveRest())
+        await finish(dataset, listener)
+
+    run(main())
+
+
+def test_keys_of_another_partition_that_the_journal_has_wait_for_it(tmp_path):
+    """They have to be read again, for which there has to be a capture of the partition."""
+    history = {}
+
+    async def look(name, through):
+        members = {"live_shards": shards(one=[name])}
+        if name == "default":
+            worker = WithHistory.with_wire(history=history, **members)
+        else:
+            worker = LiveOnly.with_wire(**members)
+        dataset = live_dataset(tmp_path, worker)
+        listener = await listen(dataset)
+        worker.wire.send(give(name, through - 10), progress(through), shard="one")
+        await until(lambda: is_through(dataset, through, name))
+        if history and name == "default":
+            await until(lambda: has_key(dataset, 15))
+        keys = [key for key, *_ in await stored(dataset, 10, 20, ["default"])]
+        await finish(dataset, listener)
+        return sorted(keys)
+
+    assert run(look("default", 20)) == [10]
+    [path] = journals(tmp_path)
+    journal, content = Journal.open(path, 1 << 30, 4_096)
+    owed = _Entry("owed", "one", _Marks(), "default", keys=(15, 15))
+    journal.note(_to_note([owed], _stops_in(content.note)))
+    journal.close()
+    history[15] = [row(15)[1]]
+    assert run(look("x", 30)) == [10]
+    assert run(look("default", 40)) == [10, 15]
 
 
 def test_what_the_journal_has_of_another_partition_waits_for_it(tmp_path):
