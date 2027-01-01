@@ -2278,20 +2278,49 @@ class LiveHub:
         room. They wait for their keys already, so nothing else changes."""
         if self._journal is None or not self._left_facts:
             return
-        left = {name: fact for name, fact in self._facts.items() if name in self._left_facts}
-        for name, gap in events.gaps_among(_texts(left)).items():
-            if gap.partition not in self._lanes or gap.shard not in self._shards:
-                continue  # That is left to a capture that has them.
-            entry = _Entry("gap", gap.shard, self._shards[gap.shard].done, gap.partition)
-            entry = replace(entry, keys=(gap.from_key, gap.to_key), reason=gap.reason)
-            entry = replace(entry, note=str(gap.occurrence), complete=left[name][0])
-            entry.number = self._next_number
-            async with self._writing:
-                if not await self._write_note([*self._noted, entry], self._owed):
-                    return
-                self._noted = [*self._noted, entry]
-            self._left_facts -= {name}
-            self._next_number = self._applied = entry.number + 1
+        async with self._writing:
+            for name in self._left_facts:
+                # Looked up only now, since meanwhile it can be published, or filled in part,
+                # and then what is left has another name.
+                if name not in (left := self._left_gaps()):
+                    continue
+                complete, gap = left[name]
+                if not self._is_noted(gap):
+                    entry = _Entry("gap", gap.shard, self._shards[gap.shard].done, gap.partition)
+                    entry = replace(entry, keys=(gap.from_key, gap.to_key), reason=gap.reason)
+                    entry = replace(entry, note=str(gap.occurrence), complete=complete)
+                    entry.number = self._next_number
+                    if not await self._write_note([*self._noted, entry], self._owed):
+                        return
+                    self._noted = [*self._noted, entry]
+                    self._next_number = self._applied = entry.number + 1
+                left = self._left_gaps()
+                self._left_facts -= {each for each in left if self._is_noted(left[each][1])}
+
+    def _left_gaps(self) -> dict[str, tuple[int, events.Gap]]:
+        """The gaps that only this process knows and its journal can keep, by name, and up to
+        where the table can have their keys without them."""
+        facts = {name: self._facts[name] for name in self._left_facts & self._facts.keys()}
+        found = {}
+        for name, gap in events.gaps_among(_texts(facts)).items():
+            shard = self._shards.get(gap.shard)
+            # The others are left to a capture that has their partition, shard and symbols.
+            if gap.partition in self._lanes and shard is not None:
+                if not gap.beyond([replace(gap, symbols=shard.spec.symbols)]):
+                    found[name] = facts[name][0], gap
+        return found
+
+    def _is_noted(self, gap: events.Gap) -> bool:
+        """Whether the note has a gap already: a longer one, or from a capture that ended
+        right after it was written."""
+        noted = []
+        for entry in self._noted:
+            if (entry.partition, entry.shard) == (gap.partition, gap.shard):
+                each = self._gap(entry)
+                if entry.number < self._lanes[gap.partition].begun:  # See _what_counts.
+                    each = replace(each, to_key=min(each.to_key, entry.complete))
+                noted.append(each)
+        return not gap.beyond(noted)
 
     async def _write_note(self, gaps: list[_Entry], owed: list[_Entry]) -> bool:
         """Writes the note of the journal, in fewer words if there is not enough
@@ -2775,7 +2804,7 @@ class LiveHub:
         self._late = [entry for entry in self._late if not is_own(entry)]
         self._placed.pop(lane.partition, None)
         self._facts = _without_partition(self._facts, lane.partition)
-        self._left_facts &= self._facts.keys()
+        self._left_facts = self._left_facts.intersection(self._facts)
         spans = [_span(entry) for entry in dropped]
         _log().warning(
             "another process captures the partition %r of %r now, so %s: %s",

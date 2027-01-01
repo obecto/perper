@@ -1,6 +1,7 @@
 """Another process takes over some of the partitions that are captured here."""
 
 import asyncio
+import contextlib
 import json
 import logging
 import shutil
@@ -957,6 +958,204 @@ def test_a_gap_without_room_is_noted_by_the_next_capture(tmp_path, room, then):
     if (room, then) == ("later", "crash"):
         missing -= {*range(20, 24)}  # The journal also has the next record after the gap.
     assert {key for first, last in gaps for key in range(first, last + 1)} == missing
+
+
+OPEN = events.Gap("x", "one", 13, 30, ("ONE",), "source", 0)
+
+
+@contextlib.asynccontextmanager
+async def only_known_here(tmp_path, *gaps, noted=()):
+    """A capture that alone knows gaps of keys that are not complete yet, and the gaps that
+    its note has had since then."""
+    worker = LiveOnly.with_wire(live_shards=shards(**BOTH))
+    dataset = live_dataset(tmp_path, worker)
+    listener = await listen(dataset)
+    worker.wire.send(give("x", 10), progress(11), shard="one")
+    await until(lambda: is_through(dataset, 11, "x"))
+    hub, had = hub_of(dataset), set()
+    note = hub._journal.note
+
+    def watched(content):
+        had.update(entry.keys for entry in _from_note(content) if entry.kind == "gap")
+        note(content)
+
+    hub._journal.note = watched
+    hub._noted = [*noted]
+    hub._facts |= {gap.own_name: (11, gap.to_fact()) for gap in gaps}
+    hub._left_facts = frozenset(hub._facts)
+    yield hub, had
+    await leave(listener)
+    await dataset.close()
+
+
+@pytest.mark.parametrize(
+    "moment, what, noted",
+    [
+        ("before", "filled", {(15, 30)}),
+        ("before", "published", set()),
+        ("while", "filled", {(13, 30)}),
+        ("while", "published", {(13, 30)}),
+    ],
+)
+def test_a_gap_that_changes_while_it_is_noted_is_noted_once(tmp_path, moment, what, noted):
+    """Its first keys are filled, or all of it is published, before the note can be written
+    or while it is. The note gets nothing that is not missing any more, and no part twice."""
+
+    async def main():
+        async with only_known_here(tmp_path, OPEN) as (hub, had):
+            write_note = hub._write_note
+
+            def change():
+                if what == "filled":
+                    hub.hint("x", 1, [replace(OPEN, to_key=14)])
+                else:
+                    hub._drop_facts({OPEN.own_name: OPEN.to_fact()})
+
+            async def write(*args):
+                is_written = await write_note(*args)
+                hub._write_note = write_note
+                change()
+                return is_written
+
+            if moment == "while":
+                hub._write_note = write
+            async with hub._writing:
+                noting = asyncio.create_task(hub._note_left())
+                await asyncio.sleep(0)
+                if moment == "before":
+                    change()
+            await noting
+            assert hub._rest().facts == {}
+            await hub._note_left()
+            assert had == noted
+
+    run(main())
+
+
+def test_a_gap_that_is_published_while_another_one_is_noted_is_not_noted(tmp_path):
+    async def main():
+        gaps = [replace(OPEN, from_key=key, to_key=key) for key in (13, 15)]
+        async with only_known_here(tmp_path, *gaps) as (hub, had):
+            write_note = hub._write_note
+
+            async def write(noted, owed):
+                is_written = await write_note(noted, owed)
+                [other] = [g for g in gaps if (g.from_key, g.to_key) != noted[-1].keys]
+                hub._drop_facts({other.own_name: other.to_fact()})
+                return is_written
+
+            hub._write_note = write
+            await hub._note_left()
+            assert len(had) == 1
+            assert hub._rest().facts == {}
+
+    run(main())
+
+
+def test_every_gap_is_noted_by_a_capture_that_has_lost_another_partition(tmp_path):
+    """The next one in the process has to note the gaps, and knows from the one before that
+    somebody else has the other partition."""
+    gaps = [replace(OPEN, from_key=key, to_key=key) for key in (13, 15, 17)]
+
+    async def main():
+        worker = LiveOnly.with_wire(live_shards=shards(**BOTH))
+        dataset = live_dataset(tmp_path, worker)
+        lease = await dataset.start_live()
+        worker.wire.send(give("x", 10), progress(11), shard="one")
+        await until(lambda: is_through(dataset, 11, "x"))
+        await take_over(dataset, "y")
+        worker.wire.send(give("y", 12), progress(12), shard="one")
+        hub = hub_of(dataset)
+        await until(lambda: hub._lanes["y"].lost is not None)
+        await dataset.stop_live(lease)
+        await hub._closed.wait()
+        table = (dataset.storage.location, dataset.stream_id)
+        facts = {gap.own_name: (11, gap.to_fact()) for gap in gaps}
+        _RESTS[table, uuid.uuid4()] = LiveRest(facts=facts)
+        lease = await dataset.start_live()
+        hub = hub_of(dataset)
+        await hub._ready.wait()
+        assert hub._failure is None
+        assert hub._lanes["y"].lost is not None
+        noted = [entry.keys for entry in _from_note(hub._journal._note) if entry.kind == "gap"]
+        assert sorted(noted) == [(13, 13), (15, 15), (17, 17)]
+        assert hub._rest().facts == {}
+        await dataset.stop_live(lease)
+        await dataset.close()
+
+    run(main())
+
+
+@pytest.mark.parametrize("fails", ["the first", "the second"])
+def test_a_gap_is_noted_once_if_a_capture_cannot_begin(tmp_path, monkeypatch, fails):
+    """It has noted the first of two gaps, but gets no answer for that or cannot note the
+    second. The next one in the process has both gaps to note again."""
+    assert run(capture(tmp_path, give("x", 10), progress(11), through=11)) == ([10], [])
+    gaps = [replace(OPEN, from_key=key, to_key=key) for key in (13, 15)]
+    write_note, tries = LiveHub._write_note, []
+
+    async def write(self, noted, owed):
+        tries.append([entry.keys for entry in noted])
+        if fails == "the second" and len(tries) == 2:
+            raise StorageError("the disk is full")
+        is_written = await write_note(self, noted, owed)
+        if fails == "the first" and len(tries) == 1:
+            raise StorageError("there was no answer")
+        return is_written
+
+    async def main():
+        worker = LiveOnly.with_wire(live_shards=shards(**BOTH))
+        dataset = live_dataset(tmp_path, worker)
+        table = (dataset.storage.location, dataset.stream_id)
+        facts = {gap.own_name: (11, gap.to_fact()) for gap in gaps}
+        _RESTS[table, uuid.uuid4()] = LiveRest(facts=facts)
+        monkeypatch.setattr(LiveHub, "_write_note", write)
+        with pytest.raises(StorageError):
+            await listen(dataset)
+        listener = await listen(dataset)
+        hub = hub_of(dataset)
+        noted = [entry.keys for entry in _from_note(hub._journal._note)]
+        assert sorted(noted) == [(13, 13), (15, 15)]
+        assert hub._rest().facts == {}
+        await leave(listener)
+        await dataset.close()
+
+    run(main())
+
+
+@pytest.mark.parametrize(
+    "other",
+    [{"partition": "z"}, {"shard": "two"}, {"symbols": ("ONE", "TWO")}],
+    ids=lambda other: next(iter(other)),
+)
+def test_a_gap_that_the_journal_cannot_keep_stays_in_the_process(tmp_path, other):
+    """This capture does not have its partition, its shard or all of its symbols."""
+
+    async def main():
+        gap = replace(OPEN, **other)
+        async with only_known_here(tmp_path, gap) as (hub, had):
+            await hub._note_left()
+            assert had == set()
+            assert hub._rest().facts == {gap.own_name: (11, gap.to_fact())}
+            hub._facts = {}
+
+    run(main())
+
+
+def test_a_note_from_before_a_partition_was_lost_has_only_complete_keys(tmp_path):
+    """The next capture takes no others from it, so they are noted again."""
+    gap = _Entry("gap", "one", _Marks(), "x", keys=(13, 30), reason="source", note="0")
+    parts = [replace(OPEN, to_key=14), replace(OPEN, from_key=20)]
+
+    async def main():
+        old = replace(gap, number=0, complete=15)
+        async with only_known_here(tmp_path, *parts, noted=[old]) as (hub, had):
+            hub._lanes["x"].begun = 1
+            await hub._note_left()
+            assert had == {(13, 30), (20, 30)}
+            assert hub._rest().facts == {}
+
+    run(main())
 
 
 @pytest.mark.parametrize("places", ["process and journal", "two captures"])
