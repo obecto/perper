@@ -145,6 +145,21 @@ class LiveRest:
         few = {partition: _joined_spans(spans) for partition, spans in found.items()}
         return replace(self, spans=tuple((p, *span) for p, spans in few.items() for span in spans))
 
+    def divided(self, partitions: Collection[str]) -> tuple[LiveRest, LiveRest]:
+        """What a capture of these partitions can do of it, and what it leaves to others."""
+
+        def part(is_of_others: bool) -> LiveRest:
+            return LiveRest(
+                tuple(span for span in self.spans if (span[0] not in partitions) == is_of_others),
+                {
+                    name: fact
+                    for name, fact in self.facts.items()
+                    if events.is_of_others(name, fact[1], partitions) == is_of_others
+                },
+            )
+
+        return part(False), part(True)
+
 
 @dataclass(frozen=True)
 class LiveTerms:
@@ -2987,13 +3002,15 @@ class LiveHub:
         declared at once."""
         found = {}
         for name, (_, text) in self._facts.items():
+            if events.is_of_others(name, text, self._lanes):
+                continue  # The journal has it from a capture with more partitions.
             if text is not None and name.startswith(events.GAPS):
                 gap = events.Gap.from_fact(text)
-                lane, through = self._lanes.get(gap.partition), _LAST_KEY
-                if lane is not None and not self._is_short_of_room:
+                lane, through = self._lanes[gap.partition], _LAST_KEY
+                if not self._is_short_of_room:
                     through = events.BEFORE_ALL if lane.is_empty else lane.known_through
                     through = max(through, _least(ends.get(gap.partition)))
-                if lane is not None and lane.lost is not None or gap.from_key > through:
+                if lane.lost is not None or gap.from_key > through:
                     continue
                 if gap.to_key > through:
                     text = replace(gap, to_key=through).to_fact()

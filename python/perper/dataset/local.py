@@ -1169,10 +1169,13 @@ class _Run:
         self._captured |= partitions
         covered = await self.covered(sorted(partitions))
         # It stays here until the new hub says what is done of it. A lost hub may have
-        # taken it over from others before.
+        # taken it over from others before. What is of other partitions is not for this one.
         own = (self._storage.location, self._stream_id)
-        found = [key for key in list(_RESTS) if key[0] == own]
-        rests = [_RESTS.pop(key, LiveRest()) for key in found]
+        rests = []
+        for table, before in [key for key in list(_RESTS) if key[0] == own]:
+            mine, others = _RESTS.get((table, before), LiveRest()).divided(partitions)
+            rests.append(mine)
+            self._remember(before, others)
         spans = {span for rest in rests for span in rest.spans}
         rest = LiveRest(tuple(sorted(spans)), joined_facts(*(rest.facts for rest in rests)))
         rest = self._remember(next(iter(attempts.values()))[0], rest)

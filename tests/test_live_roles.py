@@ -1186,6 +1186,70 @@ def test_a_gap_of_fewer_symbols_than_the_shard_has_now_is_noted(tmp_path):
     run(main())
 
 
+@pytest.mark.parametrize("what", ["a gap", "a conflict", "keys to read again"])
+def test_what_is_left_of_another_partition_waits_for_its_capture(tmp_path, what):
+    """A capture of only one partition does not have the role of the other one, so it does not
+    touch what that one still has to do. The next capture with that partition does it."""
+    gap = replace(OPEN, partition="y", shard="two", symbols=("TWO",))
+    conflict = "conflict/y/10"
+    rest = {
+        "a gap": LiveRest(facts={gap.own_name: (11, gap.to_fact())}),
+        "a conflict": LiveRest(facts={conflict: (11, "{}")}),
+        "keys to read again": LiveRest(spans=(("y", 6, 6),)),
+    }[what]
+
+    async def capture_one(name, shard):
+        worker = LiveOnly.with_wire(live_shards=shards(**{shard: [name]}))
+        dataset = live_dataset(tmp_path, worker)
+        table = (dataset.storage.location, dataset.stream_id)
+        if name == "x":
+            _RESTS[table, uuid.uuid4()] = rest
+        listener = await listen(dataset)
+        worker.wire.send(give(name, 10), progress(20), shard=shard)
+        await until(lambda: is_through(dataset, 20, name))
+        await leave(listener)
+        await until(lambda: not dataset._backend._runs)
+        facts = (await dataset._snapshot(pins=False)).facts
+        gaps = [(g.partition, g.from_key, g.to_key) for g in events.gaps_among(facts).values()]
+        await dataset.close()
+        return gaps, conflict in facts, [r for (owner, _), r in _RESTS.items() if owner == table]
+
+    async def main():
+        assert await capture_one("x", "one") == ([], False, [rest])
+        gaps, has_conflict, left = await capture_one("y", "two")
+        assert gaps == ([("y", 13, 20)] if what == "a gap" else [])
+        assert has_conflict == (what == "a conflict")
+        assert not any(each.facts.keys() & {conflict} for each in left)
+
+    run(main())
+
+
+def test_what_the_journal_has_of_another_partition_waits_for_it(tmp_path):
+    """Its shard had two partitions, and now it has one."""
+    steps = give("x", 10), give("y", 10), progress(11)
+    assert run(capture(tmp_path, *steps, through=11)) == ([10], [])
+    [path] = journals(tmp_path)
+    gap, conflict = replace(OPEN, partition="y"), "conflict/y/10"
+    waiting = {gap.own_name: (11, gap.to_fact()), conflict: (11, "{}")}
+    write_journal(path, {**take_journal(path), **_noted(waiting)})
+
+    async def look(*partitions):
+        worker = LiveOnly.with_wire(live_shards=shards(one=partitions))
+        dataset = live_dataset(tmp_path, worker)
+        listener = await listen(dataset)
+        worker.wire.send(give("x", 20), progress(30), shard="one")
+        for partition in partitions:
+            await until(lambda p=partition: is_through(dataset, 30, p))
+        facts = (await dataset._snapshot(pins=False)).facts
+        found = await gaps_of(dataset, "y"), conflict in facts
+        await leave(listener)
+        await dataset.close()
+        return found
+
+    assert run(look("x")) == ([], False)
+    assert run(look("x", "y")) == ([(13, 30)], True)
+
+
 @pytest.mark.parametrize("places", ["process and journal", "two captures"])
 @pytest.mark.parametrize(
     "older, newer, declared",
