@@ -16,6 +16,7 @@ from live_support import (
     WithHistory,
     at,
     covered,
+    fill_note,
     leave,
     leave_no_room,
     listen,
@@ -27,6 +28,7 @@ from live_support import (
     stored,
     tick,
     until,
+    watch,
 )
 
 from test_live import crash
@@ -869,6 +871,94 @@ def test_a_gap_that_goes_on_is_not_replaced_by_the_shorter_one_in_the_journal(tm
     run(main())
 
 
+LEFT_WITHOUT_ROOM = """
+import os, pathlib, sys
+from test_live_roles import *
+
+run(leave_without_room(pathlib.Path(sys.argv[1]), *sys.argv[2:], ends=lambda: os._exit(7)))
+"""
+
+
+async def leave_without_room(tmp_path, room, then, ends):
+    """A gap of published keys has no room in the journal and its note when its capture ends.
+    The same keys were lost before, and that is filled. The next capture in the same process
+    publishes nothing."""
+
+    async def begin():
+        worker = LiveOnly.with_wire(live_shards=shards(**BOTH))
+        dataset = live_dataset(tmp_path, worker)
+        lease = await dataset.start_live()
+        return dataset, worker.wire, lease, hub_of(dataset)
+
+    dataset, wire, lease, hub = await begin()
+    wire.send(give("x", 10), give("y", 10), progress(15), shard="one")
+    for partition in "xy":
+        await until(lambda p=partition: is_through(dataset, 15, p))
+    wire.send(lambda context: context.report_gap(13, 14), shard="one")
+    for partition in "xy":
+        await until(lambda p=partition: gaps_of(dataset, p))
+    for gap in await dataset.declared_gaps():
+        await dataset.fill_gap(gap, [row(13)])
+    # As long as the journal needs this one, its first state counts, which lacks the gap.
+    wire.send(give("y", 16), shard="one")
+    await until(lambda: hub._lanes["y"].held and not hub._is_cycling)
+    with outage(tmp_path / "data"):
+        refused = leave_no_room(hub)
+        wire.send(lambda context: context.report_gap(13, 14), shard="one")
+        await until(lambda: refused)
+        await dataset.stop_live(lease)
+        await until(lambda: hub._closed.is_set())
+    await dataset.close()
+
+    write_note, is_full = LiveHub._write_note, [room == "later"]
+
+    async def write(self, *args):
+        return not is_full[0] and await write_note(self, *args)
+
+    LiveHub._write_note = write  # It can be full of others when the next capture begins.
+    dataset, wire, _, hub = await begin()
+
+    later = {"at the end": [], "at once": [20], "later": [20, 24]}[room]
+
+    async def has_heard(number):
+        await until(lambda: len(hub._lanes["y"].held) == 1 + number and is_idle())
+
+    async def end(_):
+        if later:
+            await has_heard(len(later))
+        if then == "lost":
+            await take_over(dataset, "x")
+        else:
+            ends()
+
+    Racing(run_of(dataset), end, is_early=True)
+    is_idle = watch(hub)
+    await hub._ready.wait()
+    assert hub._facts
+    is_full[0] = False
+    for number, key in enumerate(later, 1):
+        wire.send(give("y", key), shard="one")
+        await has_heard(number)
+    # Before it is noted that the partition is lost, this is a crash like any other.
+    await until(lambda: hub._lanes["x"].begun and hub._are_stops_noted)
+    ends()
+
+
+@pytest.mark.parametrize("room", ["at the end", "at once", "later"])
+@pytest.mark.parametrize("then", ["crash", "lost"])
+def test_a_gap_without_room_is_noted_by_the_next_capture(tmp_path, room, then):
+    """Until then only the process knows of it, which can crash or lose the partition. There
+    is room as soon as that capture begins, and it hears nothing more or something. Or there
+    is only once it has heard something."""
+    crash(LEFT_WITHOUT_ROOM, tmp_path, room, then)
+    found, gaps = run(capture(tmp_path, progress(30), through=30))
+    assert found == [10, 13]
+    missing = {13, 14, *range(16, 31)}
+    if (room, then) == ("later", "crash"):
+        missing -= {*range(20, 24)}  # The journal also has the next record after the gap.
+    assert {key for first, last in gaps for key in range(first, last + 1)} == missing
+
+
 @pytest.mark.parametrize("places", ["process and journal", "two captures"])
 @pytest.mark.parametrize(
     "older, newer, declared",
@@ -1271,6 +1361,7 @@ def test_the_rest_of_a_gap_is_left_to_the_next_capture_like_the_whole(tmp_path):
         worker.wire.send(give("x", 10), progress(11), shard="one")
         await until(lambda: is_through(dataset, 11, "x"))
         hub, gap = hub_of(dataset), events.Gap("x", "one", 13, 30, ("A",), "source", 0)
+        fill_note(hub)
         hub._facts[gap.own_name] = 11, gap.to_fact()
         hub._left_facts |= {gap.own_name}
         worker.wire.send(progress(20), shard="one")
@@ -1343,6 +1434,7 @@ def test_a_gap_that_is_filled_while_it_is_published_does_not_stay(tmp_path):
         worker.wire.send(give("x", 10), progress(11), shard="one")
         await until(lambda: is_through(dataset, 11, "x"))
         hub, gap = hub_of(dataset), events.Gap("x", "one", 13, 16, ("A",), "source", 0)
+        fill_note(hub)
         hub._facts[gap.own_name] = 11, gap.to_fact()
         hub._left_facts |= {gap.own_name}
 

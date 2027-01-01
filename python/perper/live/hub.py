@@ -1295,6 +1295,7 @@ class LiveHub:
             if partition in self._lanes and not await self._stop_lane(copy.copy(error)):
                 raise error
         await self._note_stops()
+        await self._note_left()
         # Before this the desk keeps what it has.
         self._attempts = {name: attempt for name, (attempt, _) in terms.attempts.items()}
         self._writer_id = terms.writer
@@ -2119,6 +2120,7 @@ class LiveHub:
         for entry in entries:
             self._apply(entry)
         await self._note_stops()
+        await self._note_left()
         return True
 
     async def _accept_later(self, entry: _Entry) -> bool:
@@ -2270,6 +2272,26 @@ class LiveHub:
             self._apply(part)
             waiting = self._waiting_gaps(part).items()
             self._left_facts |= {n for n, g in waiting if g.loss == lost.loss and g.meets(lost)}
+
+    async def _note_left(self) -> None:
+        """Has the journal keep the gaps that only this process knows, as soon as its note has
+        room. They wait for their keys already, so nothing else changes."""
+        if self._journal is None or not self._left_facts:
+            return
+        left = {name: fact for name, fact in self._facts.items() if name in self._left_facts}
+        for name, gap in events.gaps_among(_texts(left)).items():
+            if gap.partition not in self._lanes or gap.shard not in self._shards:
+                continue  # That is left to a capture that has them.
+            entry = _Entry("gap", gap.shard, self._shards[gap.shard].done, gap.partition)
+            entry = replace(entry, keys=(gap.from_key, gap.to_key), reason=gap.reason)
+            entry = replace(entry, note=str(gap.occurrence), complete=left[name][0])
+            entry.number = self._next_number
+            async with self._writing:
+                if not await self._write_note([*self._noted, entry], self._owed):
+                    return
+                self._noted = [*self._noted, entry]
+            self._left_facts -= {name}
+            self._next_number = self._applied = entry.number + 1
 
     async def _write_note(self, gaps: list[_Entry], owed: list[_Entry]) -> bool:
         """Writes the note of the journal, in fewer words if there is not enough

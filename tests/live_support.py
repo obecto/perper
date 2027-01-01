@@ -257,10 +257,15 @@ def leave_no_room(hub):
         refused.append(records)
         raise JournalFull("there is no room")
 
-    journal, stops = hub._journal, len(json.dumps(hub._stops()))
-    journal.append = append
-    hub._stops_room = journal.note_bytes - len(journal._note) + stops
+    hub._journal.append = append
+    fill_note(hub)
     return refused
+
+
+def fill_note(hub):
+    """Lets the note of the journal have no more than it has now."""
+    journal, stops = hub._journal, len(json.dumps(hub._stops()))
+    hub._stops_room = journal.note_bytes - len(journal._note) + stops
 
 
 def watch(hub):

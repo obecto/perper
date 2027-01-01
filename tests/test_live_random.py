@@ -12,9 +12,9 @@ other and crash. Whatever happens, these rules hold for the gaps in the table:
 4. A record that was captured, or whose key is covered, is there or is in a gap. It is
    there once if it has an identity, and otherwise not more often than it was given.
 
-A gap for which neither the journal nor its note has room is known only to the next capture
-of the same process. So a process that has had one goes on with captures and does not crash.
-If it ends or loses the partition before the keys are in the table, nobody knows of the gap.
+A gap for which neither the journal nor its note has room is known only to the process, until
+its next capture has begun. If the process ends or loses the partition before that, nobody
+knows of the gap.
 
 They are checked with what the source has and says, what each capture has published, and the
 table. What a capture knows of itself does not count.
@@ -257,7 +257,7 @@ def make_plan(seed):
         # Right before or after something is written, at the end, or not at all.
         crash = chance.choice([None, None, chance.randint(1, 30), chance.randint(1, 60), 0])
         if any(what == "no room" for what, *_ in steps):
-            crash = None  # Only this process knows of such a gap at first.
+            crash = more.choice([None, more.randint(1, 60)])
         captures.append((journal, steps, crash))
     last = [*{journal: 0 for journal, *_ in captures}]
     chance.shuffle(last)
@@ -397,6 +397,7 @@ async def capture(path, kind, journal, steps, moment, tell):
             tell("is safe", number)
             tell("ends")
             lease, watched, hub, is_idle, is_over = await begin()
+            tell("remembers")
             continue
         elif what in ("publish", "unanswered"):
             watched.answers, watched.makes_one = what == "publish", step == [True]
@@ -568,6 +569,10 @@ def run_plan(path, kind, source, captures):
                         account.seen[journal].clear()
                         account.taken[journal].clear()
                 connections = defaultdict(Connection)  # The process does not get them back.
+            elif event == "remembers":  # The next capture has noted it in its journal.
+                for _, partition, account in pairs:
+                    if partition not in lost:
+                        account.remembered.clear()
             elif event == "lost":
                 lost.add(what[0])
                 for shard, partition, account in pairs:
@@ -598,9 +603,13 @@ def run_plan(path, kind, source, captures):
                         accounts[shard][partition].unknown |= {*range(rest[0], rest[1] + 1)}
                 connections[shard].take(own, journal, there, event == "is safe", step, *rest)
         for shard, partition, account in pairs:
-            last = max(there[partition], default=0)
-            later = {key for key in account.remembered if key > last}
-            account.forget(later - declared[shard, partition])
+            account.forget(account.remembered - declared[shard, partition])
+        # The source may have called keys complete right before it says that they are lost.
+        begun = {what[0] for event, *what in told if event == "begins"}
+        for number, (step, *rest) in enumerate(steps):
+            if step == "no room" and number not in begun:
+                for account in accounts[rest[0]].values():
+                    account.unknown |= {*range(rest[1], rest[2] + 1)}
 
     [_, (_, stored_rows)], wrong = told, [*early]
     for shard, partition, account in pairs:
