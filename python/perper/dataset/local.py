@@ -628,7 +628,7 @@ class _Run:
 
     async def _prepare(self) -> None:
         """Takes the table over, unless its columns are not known yet."""
-        snapshot = await self._dataset._history().snapshot()
+        snapshot = await self._dataset._load()
         schema = self._producer.schema
         if schema is None and snapshot is not None:
             schema = snapshot.schema

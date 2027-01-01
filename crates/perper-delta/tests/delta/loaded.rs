@@ -38,6 +38,32 @@ impl Client {
         }
     }
 
+    /// The next one that reads an entry tells the test, then waits for permission.
+    fn pause_at(&self, entry: u64) -> [Arc<Notify>; 2] {
+        let (reached, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let fault = Fault::Pause {
+            reached: Arc::clone(&reached),
+            go_on: Arc::clone(&go_on),
+        };
+        let path = format!("_delta_log/{entry:020}.json");
+        self.script.lock().unwrap().read_faults.push((path, fault));
+        [reached, go_on]
+    }
+
+    /// Waits until readers have read `count` more listings to their end, each of
+    /// which is counted once.
+    async fn finished_listings(&self, count: usize) {
+        let waiting = async {
+            while self.script.lock().unwrap().finished_listings < count {
+                tokio::task::yield_now().await;
+            }
+        };
+        let limit = std::time::Duration::from_secs(60);
+        let waited = tokio::time::timeout(limit, waiting).await;
+        waited.expect("the listings do not end");
+        self.script.lock().unwrap().finished_listings -= count;
+    }
+
     fn requests(&self) -> Vec<String> {
         std::mem::take(&mut self.script.lock().unwrap().requests)
     }
@@ -463,36 +489,56 @@ async fn readers_at_the_same_time_read_newer_entries_once() {
     client.loose.snapshot(None).await.unwrap().unwrap();
     let new = extend(&world, &mut publisher, 40).await;
     client.requests();
+    client.script.lock().unwrap().finished_listings = 0;
 
     // All have found the newer entry before one of them may read it.
-    let (reached, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let pause = Fault::Pause {
-        reached: Arc::clone(&reached),
-        go_on: Arc::clone(&go_on),
-    };
-    let fault = (format!("_delta_log/{new:020}.json"), pause);
-    client.script.lock().unwrap().read_faults.push(fault);
+    let [_, go_on] = client.pause_at(new);
     let readers: Vec<_> = (0..8)
         .map(|_| {
             let history = client.loose.clone();
             tokio::spawn(async move { history.snapshot(None).await })
         })
         .collect();
-    reached.notified().await;
-    let listings = || {
-        let script = client.script.lock().unwrap();
-        let requests = script.requests.iter();
-        requests.filter(|one| one.starts_with("LIST ")).count()
-    };
-    while listings() < 8 {
-        tokio::task::yield_now().await;
-    }
+    client.finished_listings(8).await;
     go_on.notify_one();
     for reader in readers {
         let found = reader.await.unwrap().unwrap().unwrap();
         assert_like_fresh(&world, &found, None).await;
     }
     assert_eq!(client.entries(), [new, new]);
+}
+
+/// It may not go back to its own listing, which is older than what is known then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_finds_a_version_that_was_published_while_it_waited() {
+    let (world, mut publisher, _) = filled(4).await;
+    let loaded = LoadedVersions::new(ENOUGH);
+    let [first, second, third] = [(); 3].map(|()| Client::new(&world, "team", &loaded));
+    first.loose.snapshot(None).await.unwrap().unwrap();
+    let new = extend(&world, &mut publisher, 40).await;
+
+    let [reached, go_on] = first.pause_at(new);
+    let read = |client: &Client| {
+        let history = client.loose.clone();
+        tokio::spawn(async move { history.snapshot(None).await })
+    };
+    let one = read(&first);
+    reached.notified().await;
+    let other = read(&second);
+    second.finished_listings(1).await;
+    let newest = extend(&world, &mut publisher, 50).await;
+    let found = third.loose.snapshot(Some(newest)).await.unwrap().unwrap();
+    assert_eq!(found.version(), newest);
+    go_on.notify_one();
+
+    assert!(one.await.unwrap().unwrap().unwrap().version() >= new);
+    let found = other.await.unwrap().unwrap().unwrap();
+    assert_eq!(found.version(), newest);
+    assert_like_fresh(&world, &found, None).await;
+    // It has listed the log once more, and read nothing of it again.
+    let requests = second.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(requests.iter().all(|one| one.starts_with("LIST ")));
 }
 
 /// A fixed version does not keep what leads to a newer one, so those who ask
@@ -1154,4 +1200,35 @@ async fn a_version_over_the_limit_leaves_the_others_and_is_the_only_one_of_its_k
     assert_eq!(loaded.bytes(), 2 * small + large);
     assert!(!read(three, None).await);
     assert!(!read(two, Some(version)).await && read(one, Some(version)).await);
+}
+
+/// It is within the limit without what leads to a newer one.
+#[tokio::test]
+async fn a_version_that_was_over_the_limit_takes_no_room_of_the_others() {
+    // Both versions that others have asked for stay, or there is room for it too.
+    for others in [2, 1] {
+        let (world, mut publisher, version) = filled(12).await;
+        let (large, small) = sizes(&world, version).await;
+        let loaded = LoadedVersions::new(2 * small + small / 2);
+        assert!(large > 2 * small + small / 2);
+        let clients = ["one", "two", "large"].map(|scope| Client::new(&world, scope, &loaded));
+        let (others, [.., client]) = (&clients[..others], &clients);
+        let read = async |client: &Client, asked| {
+            client.requests();
+            client.loose.snapshot(asked).await.unwrap().unwrap();
+            !client.entries().is_empty()
+        };
+        for other in others {
+            assert!(read(other, Some(version)).await);
+        }
+        // Somebody has asked for the large one by its number too.
+        assert!(read(client, None).await && !read(client, Some(version)).await);
+        extend(&world, &mut publisher, 120).await;
+        assert!(read(client, None).await);
+        for other in others {
+            assert!(!read(other, Some(version)).await);
+        }
+        assert!(!read(client, None).await);
+        assert_eq!(read(client, Some(version)).await, others.len() == 2);
+    }
 }

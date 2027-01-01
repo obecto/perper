@@ -1106,13 +1106,18 @@ attempts can repeat physical work. External actions of the client remain its own
   bigger than that alone, with some 16,000 files, does not count towards it and pushes nothing out.
   Only one such version is remembered, the last one: its reader needs that memory anyway, and
   without a limit on their number there would be none on the memory. So at most 256 MiB and the
-  biggest version are remembered. Two such tables that are read in turn are loaded from the beginning
-  each time. The process writes one warning for each such table, with the number of its files, to the
-  log `perper.dataset`. What is remembered holds no connection to the storage: that comes from the
-  reader. A table with 125 versions and 126 files takes about 0.1 MiB for a fixed version, and 1.4 to
-  2.9 MiB (with 2 and 61 columns) for the latest known one: only that one keeps the state of delta-rs
-  from which a newer version is reached. So if the latest version is asked for after a fixed one, and
-  it is newer, the whole log is read once more.
+  biggest version are remembered. That is no limit on the memory of the process: a new version is
+  built before the one before it is forgotten, several tables can be loaded at the same time, and
+  snapshots in use keep what they hold. Two such tables that are read in turn are loaded from the
+  beginning each time. The process writes one warning for each such table, with the number of its
+  files, to the log `perper.dataset`. If many of the files are small, whoever writes the table can
+  join them in its maintenance (§5.5). When a newer version takes the place of a big one that
+  somebody has asked for by its number, the older one counts like any other, and is the first to go
+  if there is no room for it. What is remembered holds no connection to the storage: that comes from
+  the reader. A table with 125 versions and 126 files takes about 0.1 MiB for a fixed version, and
+  1.4 to 2.9 MiB (with 2 and 61 columns) for the latest known one: only that one keeps the state of
+  delta-rs from which a newer version is reached. So if the latest version is asked for after a
+  fixed one, and it is newer, the whole log is read once more.
   `perper.forget_loaded_versions()` clears what is remembered. A Rust program turns this on itself
   with `Storage::remembering`.
 - **Fixed inputs.** With `input_versions={"measurements": 9}` in `find_gaps` and `to_stream`,

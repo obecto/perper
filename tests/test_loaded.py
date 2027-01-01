@@ -1,11 +1,12 @@
 """A process reads the log of a version once, through any number of clients."""
 
+import json
 import logging
 
 import pytest
 
 import perper
-from perper import StorageConfig, VersionUnavailableError, VirtualDataset, _core
+from perper import LocalBackend, StorageConfig, VersionUnavailableError, VirtualDataset
 from s3_server import S3Server
 from support import Measurements, python, rows, run
 
@@ -74,18 +75,34 @@ def test_new_clients_of_a_fixed_version_ask_the_store_once(tmp_path):
         run(main())
 
 
-def test_a_table_over_the_limit_is_told(tmp_path, monkeypatch, caplog):
-    """A real one has some 16,000 files. When it is told is tested in Rust."""
-    storage = StorageConfig.local(str(tmp_path), cache_dir=str(tmp_path / "cache"))
-    assert _core.take_large_tables() == []
-    large = [(client(storage).stream_id, 16_500, 260 << 20)]
-    monkeypatch.setattr(_core, "take_large_tables", lambda: [large.pop()] if large else [])
+@pytest.mark.parametrize("is_reader", [True, False])
+def test_a_table_over_the_limit_is_told(storage, tmp_path, caplog, is_reader):
+    """Also when it is loaded only to write to it. Its log names 25,000 files that do
+    not exist, which nobody looks for as long as no rows are read."""
+    version = run(fill(storage, 0))
+    [log] = (tmp_path / "data").rglob("_delta_log")
+    actions = map(json.loads, (log / f"{version:020}.json").read_text().splitlines())
+    added = [action["add"] for action in actions if "add" in action]
+    [file] = [add for add in added if add["path"].startswith("data/")]
+    files = [{"add": {**file, "path": f"data/all/{number}.parquet"}} for number in range(25_000)]
+    (log / f"{version + 1:020}.json").write_text("\n".join(map(json.dumps, files)))
+
+    async def main():
+        async with client(storage) as dataset:
+            for _ in range(2):  # It is told once.
+                if is_reader:
+                    assert (await dataset.latest_version()).table_version > version
+                else:
+                    request = await LocalBackend().open_request(dataset, 0, 9)
+                    await request.wait()
+                    await request.close()
+                perper.forget_loaded_versions()
+
     caplog.set_level(logging.WARNING, "perper.dataset")
-    run(fill(storage, 0, 10))
-    messages = [record.getMessage() for record in caplog.records]
-    [told] = [message for message in messages if "its log takes" in message]
-    assert told.startswith(f"table {client(storage).stream_id} has 16500 files")
-    assert "about 260 MiB" in told
+    run(main())
+    [told] = [record.getMessage() for record in caplog.records]
+    # Beside these files there are one with rows and one of Perper.
+    assert told.startswith(f"table {client(storage).stream_id} has 25002 files")
 
 
 CHILD = """

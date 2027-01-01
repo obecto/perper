@@ -31,6 +31,9 @@ use crate::table::RawTable;
 /// over the limit alone does not count towards it, and only the last one of them
 /// is remembered: whoever reads such a table needs that memory anyway. An error
 /// is never remembered.
+///
+/// The limit is for what is remembered. What is being loaded, and what snapshots
+/// in use hold, takes memory beside it.
 #[derive(Clone, Debug)]
 pub struct LoadedVersions(Arc<Shared>);
 
@@ -160,7 +163,8 @@ impl LoadedVersions {
         self.0.process == std::process::id()
     }
 
-    /// Forgets everything. What is being loaded now may be remembered later.
+    /// Forgets all versions. What is being loaded now may be remembered later.
+    /// Which tables were over the limit stays known, so that each is told once.
     pub fn clear(&self) {
         if let Some(mut content) = self.content() {
             content.versions.clear();
@@ -209,7 +213,7 @@ impl LoadedVersions {
             if known == version || (known < version && !known_is_fixed) {
                 content.remove(address, known);
             } else if known < version {
-                content.drop_state(address, known);
+                content.drop_state(address, known, limit);
             }
         }
         content.uses += 1;
@@ -285,8 +289,11 @@ impl LoadedVersions {
         };
         content.turns.retain(|_, turn| turn.strong_count() > 0);
         let known = content.turns.entry((address.clone(), version));
-        let known = known.or_insert_with(|| Arc::downgrade(&turn));
-        known.upgrade().unwrap_or(turn)
+        let known = known.or_default();
+        known.upgrade().unwrap_or_else(|| {
+            *known = Arc::downgrade(&turn);
+            turn
+        })
     }
 }
 
@@ -299,8 +306,13 @@ impl Content {
             .collect()
     }
 
-    fn drop_state(&mut self, address: &Address, version: u64) {
+    /// A version over the limit can be within it after that, and then takes room
+    /// of the others. If there is too little, it is the first one to go.
+    fn drop_state(&mut self, address: &Address, version: u64, limit: u64) {
         if let Some(entry) = self.versions.get_mut(&(address.clone(), version)) {
+            if entry.bytes > limit {
+                entry.last_use = 0;
+            }
             entry.found.raw.drop_state();
             self.bytes -= entry.bytes;
             entry.bytes = entry.found.raw.estimated_bytes();

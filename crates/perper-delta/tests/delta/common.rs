@@ -86,6 +86,8 @@ pub struct Script {
     /// Listings whose prefix contains the text, one entry per occurrence. They
     /// tell the test, then wait for permission before they look.
     pub paused_listings: Vec<(String, Arc<Notify>, Arc<Notify>)>,
+    /// How many listings were read to their end.
+    pub finished_listings: usize,
     /// How far the clock of the store is ahead of the one of this machine.
     pub store_ahead: TimeDelta,
     /// Lists the objects like S3, in the order of their names. A disk has no
@@ -348,6 +350,11 @@ impl ObjectStore for TestStore {
         } else {
             self.dated(self.inner.list(prefix))
         };
+        let script = Arc::clone(&self.script);
+        let end = stream::once(async move { script.lock().unwrap().finished_listings += 1 });
+        let listed = listed
+            .chain(end.filter_map(|()| std::future::ready(None)))
+            .boxed();
         if !lists_like_s3 {
             return listed;
         }

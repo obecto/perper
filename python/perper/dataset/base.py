@@ -362,18 +362,26 @@ class VirtualDataset:
         The log and the local cache can still have a fixed version whose files
         were cleaned up. Without a pin the store is asked at every call, so that
         every way to look at such a version gives the same answer."""
+        snapshot = await self._load(version, pins=pins)
+        if snapshot is not None and self._descriptor is None:
+            self._descriptor = snapshot.descriptor
+        return snapshot
+
+    async def _load(
+        self, version: int | None = None, *, pins: bool = True
+    ) -> _core.Snapshot | None:
+        """Loads a version, and tells which tables were found to be very large."""
         snapshot = await self._history(pins=pins).snapshot(version)
         for stream, files, size in _core.take_large_tables():
             logging.getLogger("perper.dataset").warning(
                 "table %s has %d files, and its log takes about %d MiB in memory: more than all "
                 "other tables may take together. Only one such table is remembered at a time. "
-                "Joining its small files with maintain() makes it smaller",
+                "If many of the files are small, whoever writes the table can join them in its "
+                "maintenance",
                 stream,
                 files,
                 size >> 20,
             )
-        if snapshot is not None and self._descriptor is None:
-            self._descriptor = snapshot.descriptor
         return snapshot
 
     def _partitions(self, snapshot: _core.Snapshot) -> list[str]:
