@@ -209,11 +209,17 @@ impl LoadedVersions {
         let version = found.raw.version;
         for (known, known_is_fixed) in content.versions_at(address) {
             is_fixed |= known_is_fixed && known == version;
-            // Only the greatest version serves the question for the latest one.
-            if known == version || (known < version && !known_is_fixed) {
+            // Only the greatest version serves the question for the latest one. An older
+            // one stays if somebody asked for it by its number, but without its state.
+            // A large one goes even then: without its state it could count as a small
+            // one, and push out versions of other tables. If somebody asks for it
+            // again, it is loaded without a state, and then it stays.
+            let entry = &content.versions[&(address.clone(), known)];
+            let is_large = entry.bytes > limit && entry.found.raw.has_state();
+            if known == version || (known < version && (!known_is_fixed || is_large)) {
                 content.remove(address, known);
             } else if known < version {
-                content.drop_state(address, known, limit);
+                content.drop_state(address, known);
             }
         }
         content.uses += 1;
@@ -306,13 +312,8 @@ impl Content {
             .collect()
     }
 
-    /// A version over the limit can be within it after that, and then takes room
-    /// of the others. If there is too little, it is the first one to go.
-    fn drop_state(&mut self, address: &Address, version: u64, limit: u64) {
+    fn drop_state(&mut self, address: &Address, version: u64) {
         if let Some(entry) = self.versions.get_mut(&(address.clone(), version)) {
-            if entry.bytes > limit {
-                entry.last_use = 0;
-            }
             entry.found.raw.drop_state();
             self.bytes -= entry.bytes;
             entry.bytes = entry.found.raw.estimated_bytes();

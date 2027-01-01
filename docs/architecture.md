@@ -1111,12 +1111,13 @@ attempts can repeat physical work. External actions of the client remain its own
   snapshots in use keep what they hold. Two such tables that are read in turn are loaded from the
   beginning each time. The process writes one warning for each such table, with the number of its
   files, to the log `perper.dataset`. If many of the files are small, whoever writes the table can
-  join them in its maintenance (§5.5). When a newer version takes the place of a big one that
-  somebody has asked for by its number, the older one counts like any other, and is the first to go
-  if there is no room for it. What is remembered holds no connection to the storage: that comes from
-  the reader. A table with 125 versions and 126 files takes about 0.1 MiB for a fixed version, and
-  1.4 to 2.9 MiB (with 2 and 61 columns) for the latest known one: only that one keeps the state of
-  delta-rs from which a newer version is reached. So if the latest version is asked for after a
+  join them in its maintenance (§5.5). When a newer version takes the place of a big one, the older
+  one is forgotten, also when somebody has asked for it by its number. Whoever asks for that number
+  again loads it once more. Then it is remembered like any other fixed version, and a newer one
+  alone is no reason to forget it. What is remembered holds no connection to the storage: that comes
+  from the reader. A table with 125 versions and 126 files takes about 0.1 MiB for a fixed version,
+  and 1.4 to 2.9 MiB (with 2 and 61 columns) for the latest known one: only that one keeps the state
+  of delta-rs from which a newer version is reached. So if the latest version is asked for after a
   fixed one, and it is newer, the whole log is read once more.
   `perper.forget_loaded_versions()` clears what is remembered. A Rust program turns this on itself
   with `Storage::remembering`.
