@@ -511,7 +511,7 @@ async fn others_are_read_only_when_they_can_share_a_part_with_a_file_without_a_d
         let plan = OptimizePlan::new(publisher.snapshot(), &publish, &config, 0);
         let id = attempt(&publisher, 1000);
         let prepared = publisher.snapshot().prepare_optimize(&plan, id).await;
-        prepared.unwrap();
+        let _ = prepared.unwrap();
         let requests = world.take_requests();
         let count = |path: &String| {
             let reads = requests.iter().filter(|one| one.starts_with("GET "));
