@@ -282,6 +282,11 @@ def partitions_of(facts: Mapping[str, str | None], among: Iterable[str]) -> list
     return [partition for partition in among if _escaped(partition) in found]
 
 
+def is_of_others(name: str, text: str | None, partitions: Iterable[str]) -> bool:
+    """Whether a fact that waits is about a partition, and that is none of these."""
+    return name.startswith((*GAPS, *CONFLICTS)) and not partitions_of({name: text}, partitions)
+
+
 @dataclass(frozen=True)
 class Uncaptured:
     """Keys that nobody has stored: the capture began later or stood still."""

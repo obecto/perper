@@ -119,6 +119,7 @@ def live_dataset(
     backend=None,
     storage=None,
     id="live",
+    inputs=None,
     **config,
 ):
     settings = {"linger": 0.05, "retry_delay": 0.05, "restart_delay": 0.01, **config}
@@ -128,6 +129,7 @@ def live_dataset(
         id,
         worker_type,
         storage=storage or StorageConfig.local(str(tmp_path / "data")),
+        inputs=inputs,
         publish_config=PublishConfig(target_file_size_bytes=1 << 20, flush_interval=latency),
         backend=backend or LocalBackend(live=LiveConfig(journal_dir, **settings)),
     )
